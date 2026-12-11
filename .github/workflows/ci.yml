@@ -41,22 +41,34 @@ jobs:
       - name: Restore (app + tests)
         run: |
           dotnet restore Gui/FolderArchiver.Gui.csproj
+          dotnet restore tests/FolderArchiver.TestSupport/FolderArchiver.TestSupport.csproj
           dotnet restore tests/FolderArchiver.Core.Tests/FolderArchiver.Core.Tests.csproj
+          dotnet restore tests/FolderArchiver.Cli.Tests/FolderArchiver.Cli.Tests.csproj
+          dotnet restore tests/FolderArchiver.Ui.Tests/FolderArchiver.Ui.Tests.csproj
 
       - name: Build (app + tests)
         run: |
           dotnet build Gui/FolderArchiver.Gui.csproj -c Release --no-restore --nologo
           dotnet build tests/FolderArchiver.Core.Tests/FolderArchiver.Core.Tests.csproj -c Release --no-restore --nologo
+          dotnet build tests/FolderArchiver.Cli.Tests/FolderArchiver.Cli.Tests.csproj -c Release --no-restore --nologo
+          dotnet build tests/FolderArchiver.Ui.Tests/FolderArchiver.Ui.Tests.csproj -c Release --no-restore --nologo
 
       - name: Install z3 (SMT 规格证明用)
         shell: pwsh
         run: choco install z3 -y --no-progress
 
       - name: Fast tests (白盒 + 线性 Z3 规格)
-        run: >
-          dotnet test tests/FolderArchiver.Core.Tests -c Release --no-build --nologo
-          --filter "Category!=slow" --logger "trx;LogFileName=fast.trx" --results-directory TestResults
-
+        shell: pwsh
+        run: |
+          # 三份测试：引擎/规格、CLI、UI
+          $projects = @('tests/FolderArchiver.Core.Tests','tests/FolderArchiver.Cli.Tests','tests/FolderArchiver.Ui.Tests')
+          $fail = 0
+          foreach ($p in $projects) {
+            Write-Host ('== ' + $p)
+            & dotnet test $p -c Release --no-build --nologo --filter 'Category!=slow' --results-directory TestResults
+            if ($LASTEXITCODE -ne 0) { $fail++ }
+          }
+          if ($fail -gt 0) { throw "$fail 个测试工程失败" }
       - name: Upload test results (fast)
         if: always()
         uses: actions/upload-artifact@v7
@@ -66,7 +78,10 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Self test (numtest / 4 条归档路径 / 解包哈希 / tar+zstd 校验)
+      - name: Self test (4 条归档路径 / 解包哈希 / tar+zstd 校验，跑 CLI 控制台程序)
+        shell: pwsh
+        env:
+          FA_LANG: en        # runner 是英文环境：显式钉住，避免断言依赖界面语言
         run: pwsh -NoProfile -File scripts/self-test.ps1 -SkipBuild
 
       - name: Publish single-file
@@ -91,7 +106,7 @@ jobs:
             Write-Host ('  ' + $p + '  ' + $len + ' B')
           }
           # 用发布目录里这一对 tar/zstd 真跑一次：归档 -> zstd -t -> 解包比对文件数
-          $exe = 'Gui/publish/FolderArchiver.exe'
+          $exe = 'Gui/publish/FolderArchiver.Cli.exe'
           $tree = Join-Path $env:TEMP 'fa-ci-tree'
           Remove-Item $tree -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory (Join-Path $tree 'a') -Force | Out-Null
@@ -99,29 +114,30 @@ jobs:
           1..50 | ForEach-Object { [IO.File]::WriteAllText((Join-Path $tree ('a\f' + $_ + '.txt')), $payload) }
           $dest = Join-Path $env:TEMP 'fa-ci-arc'
           Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue
-          & $exe --cli archive --src $tree --dest $dest --level 3 --pack auto | Out-Host
+          & $exe archive --src $tree --dest $dest --level 3 --pack auto | Out-Host
           $arc = Get-ChildItem $dest -File | Where-Object { $_.Name -like '*.tar.zst*' } | Select-Object -First 1
           if (-not $arc) { throw '发布产物没有生成归档' }
           & (Join-Path $bin 'zstd.exe') -t $arc.FullName | Out-Host
           if ($LASTEXITCODE -ne 0) { throw '内置 zstd 校验归档失败' }
           $x = Join-Path $env:TEMP 'fa-ci-x'
           Remove-Item $x -Recurse -Force -ErrorAction SilentlyContinue
-          & $exe --cli extract --arc $arc.FullName --out $x | Out-Host
+          & $exe extract --arc $arc.FullName --out $x | Out-Host
           $n = @(Get-ChildItem $x -Recurse -File).Count
           if ($n -ne 50) { throw ('解包文件数 ' + $n + ' != 50（内置 tar 有问题）') }
           Write-Host '  bundled tar/zstd OK'
 
-      - name: Smoke test published exe
+      - name: Smoke test published CLI
         shell: pwsh
         run: |
-          $exe = 'Gui/publish/FolderArchiver.exe'
-          $out = & $exe --cli numtest 2>&1
+          $exe = 'Gui/publish/FolderArchiver.Cli.exe'
+          $out = & $exe archive --help 2>&1
           $out | Write-Host
-          if ($out -notmatch 'PASS' -or $out -match 'FAIL') { throw 'published exe numtest failed' }
-          $sc = & $exe --cli showconfig 2>&1
+          if ((($out -join "`n") -notmatch 'Usage|用法')) { throw 'published CLI help failed' }
+          $sc = & $exe showconfig 2>&1
           $sc | Write-Host
-          if ($sc -notmatch 'toml') { throw 'showconfig failed' }
+          if ((($sc -join "`n") -notmatch 'toml')) { throw 'showconfig failed' }
 
+          if (-not (Test-Path 'Gui/publish/FolderArchiver.exe')) { throw 'GUI exe 不在发布目录' }
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
@@ -160,9 +176,13 @@ jobs:
         run: choco install z3 -y --no-progress
 
       - name: Slow specs (符号×符号 / 符号除数)
-        run: >
-          dotnet test tests/FolderArchiver.Core.Tests -c Release --nologo
-          --filter "Category=slow" --logger "trx;LogFileName=slow.trx" --results-directory TestResults
+        shell: pwsh
+        run: |
+          foreach ($p in @('tests/FolderArchiver.Core.Tests','tests/FolderArchiver.Ui.Tests')) {
+            Write-Host ('== ' + $p)
+            & dotnet test $p -c Release --nologo --filter 'Category=slow' --results-directory TestResults
+            if ($LASTEXITCODE -ne 0) { throw ($p + ' 的慢层规格失败') }
+          }
 
       - name: Upload test results (slow)
         if: always()

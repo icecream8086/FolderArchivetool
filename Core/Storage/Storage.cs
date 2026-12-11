@@ -24,7 +24,7 @@ public sealed class Storage : IDisposable
     public OpenDAL.OperatorOutputStream OpenWrite(string key, int partMb = 0, int bufferSize = 8 << 20)
     {
         var wo = partMb > 0
-            ? new WriteOptions { Chunk = partMb * 1024 * 1024 }
+            ? new WriteOptions { Chunk = S3PartSize.Bytes(partMb) }
             : new WriteOptions();
         return op.OpenWriteStream(Config.ObjectKey(key), wo, bufferSize);
     }

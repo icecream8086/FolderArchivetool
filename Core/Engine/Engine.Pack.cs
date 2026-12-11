@@ -80,6 +80,7 @@ public static partial class Engine
         {
             // 每条压缩车道给多少线程：车道多就少给（避免超额订阅），车道少就多给
             int zThreads = Math.Clamp(Environment.ProcessorCount / Math.Max(1, compLanes), 1, 4);
+              Exception? pipeError = null;   // 车道异常以前被 catch 吞掉 → 空归档还报成功
             var startedAt = Stopwatch.GetTimestamp();
             long peakBytes = 0;
             AppLog.UiLine(I18n.T("ui.pipeStart", units.Length, lanes, compLanes, level));
@@ -172,9 +173,9 @@ public static partial class Engine
 
             _ = Task.Run(async () =>
             {
-                try { await Task.WhenAll(tarTasks); } catch { }
+              try { await Task.WhenAll(tarTasks); } catch (Exception ex) { pipeError ??= ex; }
                 shardQ.CompleteAdding();
-                try { await Task.WhenAll(compTasks); } catch { }
+              try { await Task.WhenAll(compTasks); } catch (Exception ex) { pipeError ??= ex; }
                 frameQ.CompleteAdding();
             });
 
@@ -240,6 +241,7 @@ public static partial class Engine
                     double sec = Stopwatch.GetElapsedTime(startedAt).TotalSeconds;
                     AppLog.Info(I18n.T("e.framesDone", info.Segments.Count, info.TotalBytes));
                     double outMb = info.TotalBytes / 1048576.0;
+              if (pipeError != null) throw new IOException(I18n.T("e.pipeFailed", pipeError.Message), pipeError);
                     AppLog.UiLine(I18n.T("ui.pipeDone", info.Segments.Count, sec.ToString("0.0"),
                         (peakBytes / 1048576.0).ToString(outMb < 1 || peakBytes < 1048576 ? "0.00" : "0.0"),
                         outMb.ToString(outMb < 1 ? "0.00" : "0.0"),

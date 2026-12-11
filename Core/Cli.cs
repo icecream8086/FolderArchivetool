@@ -20,6 +20,16 @@ public static class Cli
         public override void Flush() { try { a.Flush(); } catch { } try { b.Flush(); } catch { } }
     }
 
+    /// 数值参数的校验（纯函数，便于单测）：null = 合法；非 null = 给用户看的错误
+    public static string? NumberArgError(string key, string? raw)
+    {
+        if (string.IsNullOrEmpty(raw)) return null;                  // 没给就是不覆盖
+        return int.TryParse(raw, System.Globalization.NumberStyles.Integer,
+                            System.Globalization.CultureInfo.InvariantCulture, out _)
+            ? null
+            : I18n.T("cli.badNumber", "--" + key, raw);
+    }
+
     /// 源卷没有机器基准时提醒一次（stderr 风格，但走普通输出，免得被当错误）
     static void WarnNoBench(string src)
     {
@@ -42,23 +52,27 @@ public static class Cli
 
     public static int Run(string[] args)
     {
-        // POSIX 实用工具语法：显式 spec 表 + 严格错误（未知选项/缺参数都报错，不静默猜）
-        var spec = CliOptionSpec.Build();
-        var parsed = PosixArgs.Parse(args, spec.ByName, spec.Shorts);
-        if (parsed.Error != null)
+        // 解析交给 System.CommandLine（轮子）：选项表 / --help / 未知选项 / 退出码都由它保证；
+        // 这里只把它给的 ParseResult 转成老的 Get/Int/flags 视图，业务代码一行不用改。
+        var inv = CliInvocation.Parse(args);
+        if (inv.HelpRequested) return 0;
+        if (inv.Errors.Count > 0)
         {
-            Console.WriteLine(I18n.T("cli.badOption", parsed.Error));
-            Console.WriteLine(I18n.T("cli.usage"));
+            foreach (var e in inv.Errors) Console.WriteLine(I18n.T("cli.badOption", e));
             return 2;
         }
-        var opt = parsed.Values;
-        var flags = parsed.Flags;
-        string mode = opt.TryGetValue("cli", out var m0) && !string.IsNullOrEmpty(m0)
-            ? m0!
-            : (parsed.Operands.Count > 0 ? parsed.Operands[0] : "help");
-        string Get(string k, string d = null) => opt.TryGetValue(k, out var v) ? v : d;
+        var opt = inv.Values;
+        var flags = inv.Flags;
+        string mode = inv.Mode;
+        string Get(string k, string d = null) => opt.TryGetValue(k, out var v) && v != null ? v : d;
         int Int(string k, int d) => int.TryParse(Get(k), out var v) ? v : d;
 
+        // 数值参数严格校验：以前 --vol-mb abc / 99999999999 会被 int.TryParse 静默吃掉 → 变成“不分卷”
+        foreach (var numKey in new[] { "level", "threads", "part-mb", "up-threads", "vol-mb", "shards" })
+        {
+            var bad = NumberArgError(numKey, Get(numKey));
+            if (bad != null) { Console.WriteLine(bad); return 2; }
+        }
 
         AppLog.EchoUiToConsole = true;      // 算法状态在命令行也看得见
         // CLI 也要按 toml 的语言设置走
@@ -111,7 +125,7 @@ public static class Cli
                     var gi = string.IsNullOrWhiteSpace(giPath) ? null : GitIgnoreSupport.Load(giPath);
                     if (gi != null)
                     {
-                        Console.WriteLine("gitignore: " + gi + (gi.Patterns.Count > 0 ? " → " + string.Join(", ", gi.Patterns.Take(6)) : ""));
+                        Console.WriteLine("gitignore: " + gi);
                         foreach (var w in gi.Warnings.Take(3)) Console.WriteLine(I18n.T("cli.hint", w));
                     }
                     WarnNoBench(Get("src"));
@@ -121,13 +135,12 @@ public static class Cli
                         DestDir = Get("dest"),
                         Level = Int("level", 3),
                         Threads = Int("threads", 0),
-                        Excludes = Get("exclude"),
                         OutFileName = Get("name"),
                         VolumeMb = Int("vol-mb", 0),
                         Manifest = flags.Contains("manifest"),
                         ManifestFormat = Get("manifest-format"),
                         IncludeTopDir = flags.Contains("with-top-dir"),
-                        ExtraExcludes = gi?.Patterns,
+                        GitIgnorePath = giPath,
                         Shards = Int("shards", 0),
                         Pack = Get("pack", "single"),
                     });
@@ -155,7 +168,6 @@ public static class Cli
                         Source = Get("src"),
                         Level = Int("level", 3),
                         Threads = Int("threads", 0),
-                        Excludes = Get("exclude"),
                         Storage = s3,
                         Key = Get("key"),
                         PartMb = Int("part-mb", 0),
@@ -164,7 +176,7 @@ public static class Cli
                         Manifest = flags.Contains("manifest"),
                         ManifestFormat = Get("manifest-format"),
                         VolumeMb = Int("vol-mb", 0),
-                        ExtraExcludes = gi2?.Patterns,
+                        GitIgnorePath = giPath2,
                         Pack = Get("pack", "single"),
                     });
                     return Wait(job, () => 0);

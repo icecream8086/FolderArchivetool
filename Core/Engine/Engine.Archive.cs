@@ -18,7 +18,8 @@ public static partial class Engine
         public string SrcFull = "", Parent = "", Leaf = "", Stamp = "";
         public string FileName = "", Key = "", PendingPart = "", PendingFinal = "";
         public string TarWorkDir = "";
-        public string[] Excludes = Array.Empty<string>();
+        public List<string> IgnoredRoots = new();               // .gitignore 过滤：最外层被忽略路径（tar --exclude）
+        public Func<string, bool, bool>? Ignore;                  // .gitignore 过滤谓词（纯函数，幂等）
         public string[] ZstdArgs = Array.Empty<string>();
         public List<string> TarArgs = new();
         public List<string>[]? Units;
@@ -32,7 +33,7 @@ public static partial class Engine
         ctx.ToMp = ctx.ToS3 && r.Multipart;
 
         var job = new Job { Kind = ctx.ToMp ? "archiveS3Mp" : (ctx.ToS3 ? "archiveS3" : "archive") };
-        PlanArchive(job, ctx, r.Source, r.Level, r.Threads, r.Excludes, r.ExtraExcludes, r.Pack, r.Shards, r.VolumeMb);
+        PlanArchive(job, ctx, r.Source, r.Level, r.Threads, r.GitIgnorePath, r.Pack, r.Shards, r.VolumeMb);
         ApplyJobOptions(job, ctx, r.OutFileName, r.Manifest, r.ManifestFormat, r.Key);
 
         if (PrepareSink(job, ctx, r.Storage, r.DestDir, r.Key, r.OutFileName))
@@ -51,22 +52,24 @@ public static partial class Engine
     }
 
     /// 阶段一：扫描 + 调度决策（含分片/unit 划分、名字、日志）
-    static void PlanArchive(Job job, ArchiveCtx ctx, string src, int level, int threads, string? excludes,
-                            IEnumerable<string>? extraExcludes, string? pack, int shards, int volumeMb)
+    static void PlanArchive(Job job, ArchiveCtx ctx, string src, int level, int threads, string? gitIgnorePath,
+                            string? pack, int shards, int volumeMb)
     {
         ctx.SrcFull = Path.GetFullPath(src).TrimEnd('\\');
         ctx.Parent = Path.GetDirectoryName(ctx.SrcFull) ?? "";
         ctx.Leaf = Path.GetFileName(ctx.SrcFull) ?? "";
         if (string.IsNullOrEmpty(ctx.Parent) || string.IsNullOrEmpty(ctx.Leaf))
             throw new InvalidOperationException(I18n.T("e.rootNotSupported"));
-        if (HasNonBmp(ctx.Leaf)) throw new InvalidOperationException(I18n.T("e.emojiLeaf"));
+        if (!AnsiSafe(ctx.Leaf))
+            throw new InvalidOperationException(I18n.T("e.unsafeNames", 1, AnsiCodePage, ctx.Leaf));
 
-        ctx.Excludes = SplitExcludes(excludes ?? "").Concat(extraExcludes ?? Enumerable.Empty<string>())
-                                              .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        ctx.Ignore = GitIgnoreSupport.Filter(gitIgnorePath);   // 排除规则唯一来源：.gitignore（取反/锚定交给轮子）
 
         // 一次遍历拿总数 + 清单（后面按 unit 轮转分配，不再走第二遍目录树）
-        var scan = ScanSource(ctx.SrcFull, ctx.Excludes, 20, null, collect: true);
+        var scan = ScanSource(ctx.SrcFull, ctx.Ignore, 20, null, collect: true);
+        ctx.IgnoredRoots = scan.IgnoredRoots;
         job.ScannedFiles = scan.Files;
+        if (scan.IgnoredRoots.Count > 0) AppLog.UiLine(I18n.T("e.ignoredRoots", scan.IgnoredRoots.Count));
 
         int cap = threads > 0 ? threads : Environment.ProcessorCount;
         var bench = Bench.LoadFor(ctx.SrcFull);
@@ -88,6 +91,28 @@ public static partial class Engine
         ctx.TotalBytes = scan.Bytes;
         ctx.TotalFiles = scan.Files;
 
+        // 分片要靠 -T 清单，而 bsdtar 清单只认 ANSI：有 emoji(非 BMP) 之类的名字就只能走单流
+        if (ctx.ShardCount > 1 && scan.Rels != null)
+        {
+            var bad = scan.Rels.FirstOrDefault(r => !AnsiSafe(r));
+            if (bad != null)
+            {
+                ctx.ShardCount = 1;
+                AppLog.UiLine(I18n.T("e.listEncodingSingle", bad));
+            }
+        }
+        job.ShardUsed = ctx.ShardCount;
+
+        // 有忽略时就别用递归 tar + 逐条 --exclude 了：忽略项多了会撞 Windows 命令行长度上限。
+        // 扫描期已经把忽略项剔掉，这里强制走“清单驱动”（--no-recursion -T），一处逻辑管到底。
+        if (scan.IgnoredRoots.Count > 0 && ctx.Units == null && scan.Rels != null)
+        {
+            ctx.ShardCount = 1;
+            ctx.Units = new[] { scan.Rels };
+            scan.Rels = null;
+            AppLog.UiLine(I18n.T("e.ignoredListMode", scan.IgnoredRoots.Count));
+        }
+
         int unitCount = Math.Max(ctx.ShardCount, plan.Units);
         if (unitCount > 1 && scan.Rels != null)
         {
@@ -95,6 +120,12 @@ public static partial class Engine
             for (int i = 0; i < scan.Rels.Count; i++) ctx.Units[i % unitCount].Add(scan.Rels[i]);
             scan.Rels = null;                                                      // 分完即释放
         }
+        // bsdtar 遇到「当前 ANSI 代码页表示不了」的名字会崩（0xC0000005）：
+        // 实测连 --exclude 里带这种字符也会崩，所以只能拦下来报错，不能“跳过”。
+        if (scan.Unsafe.Count > 0)
+            throw new InvalidOperationException(I18n.T("e.unsafeNames",
+                scan.Unsafe.Count, AnsiCodePage, string.Join("\n  ", scan.Unsafe)));
+
         job.St.TotalBytes = scan.Bytes;
         string avg = scan.Files > 0 ? Fmt.Human(scan.Bytes / scan.Files) : "0 B";
         AppLog.Info(I18n.T("e.planLog", scan.Files, Fmt.Human(scan.Bytes), avg, level)
@@ -131,7 +162,7 @@ public static partial class Engine
                      : string.Equals(manifestFormat, "both", StringComparison.OrdinalIgnoreCase) ? ManifestFormat.Both
                      : ManifestFormat.Txt;
         job.SrcFull = ctx.SrcFull;
-        job.Excludes = ctx.Excludes;
+        job.IgnoredRoots = ctx.IgnoredRoots;
         job.Level = ctx.Level;
         job.Threads = ctx.Threads;
         job.S3Key = key ?? "";
@@ -222,11 +253,12 @@ public static partial class Engine
         AttachMonitor(job, true, false, ctx.PendingPart, ctx.PendingFinal, progress);
     }
 
-    /// 阶段四：tar 参数（单流用；流水只取 --exclude 那几条）
+    /// 阶段四：tar 参数（单流用；流水只取 --exclude 那几条，来自 .gitignore 过滤出的最外层被忽略路径）
     static void BuildTarArgs(ArchiveCtx ctx, bool includeTopDir)
     {
         ctx.TarArgs = new List<string> { "-cf", "-", "-v" };
-        foreach (var e in ctx.Excludes)
+        // 清单驱动（--no-recursion -T）时忽略项已从清单里剔除：再塞 --exclude 只会撞命令行长度上限
+        foreach (var e in (ctx.Units == null ? (IReadOnlyList<string>)ctx.IgnoredRoots : Array.Empty<string>()))
         {
             var rel = e.Replace('\\', '/');
             if (includeTopDir && !rel.StartsWith(ctx.Leaf + "/")) rel = ctx.Leaf + "/" + rel;

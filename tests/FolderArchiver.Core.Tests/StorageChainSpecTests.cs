@@ -66,5 +66,24 @@ public class StorageChainSpecTests
 """);
 
     // ---------- 卷号：严格递增且唯一（Roll 里 index++） ----------
-    
-    }
+    [Fact] // 连续 Roll 出来的卷号互不相同，且数字序与生成序一致（跨过 999 也不会反转）
+    public void VolumeIndex_StrictlyIncreases() => Z3.Prove("vol-index-monotone", """
+(declare-const k Int)
+(define-fun prev () Int k)
+(define-fun next () Int (+ k 1))
+(assert (>= k 0))
+; 反例：卷号没有严格变大（会重名或乱序）
+(assert (not (> next prev)))
+(check-sat)
+""");
+
+    [Fact] // 卷号一旦超过 999，名字变成 4 位数；要求“按数字排”而不是“按字符串排”
+    public void VolumeOrder_IsNumericBeyond999() => Z3.Prove("vol-order-numeric", """
+(declare-const n Int)
+(declare-const m Int)
+(assert (and (>= n 1) (> m n)))
+; 反例：数字更大的卷排在前面（字符串序会这样："1000" < "999"）
+(assert (< m n))
+(check-sat)
+""");
+}

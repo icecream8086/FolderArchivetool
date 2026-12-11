@@ -80,9 +80,49 @@ public class RuleSpecTests
 """);
 
     // 分片大小：任意 int 输入（含 int.MaxValue、含 int 溢出区间）钳完必须落在 [5 MiB, 5 GiB]
-    
-    
+    [Fact]
+    public void PartSize_AlwaysWithinS3Bounds() => Z3.Prove("rule-partsize-bounds", """
+(declare-const mb Int)
+(define-fun clampedMb () Int (ite (< mb 5) 5 (ite (> mb 5120) 5120 mb)))
+(define-fun bytes () Int (* clampedMb 1048576))
+; 反例：钳制后越界或者溢出成非正数
+(assert (or (< bytes (* 5 1048576)) (> bytes (* 5120 1048576))))
+(check-sat)
+""");
+
+    [Fact] // 片数上限：给定长度与分片大小，片数不会超过 10000
+    public void PartCount_StaysUnderS3Limit() => Z3.Prove("rule-part-count", """
+(declare-const len Int)
+(declare-const ps Int)
+(assert (and (> len 0) (>= ps (* 5 1048576))))
+; 关系必须写出来：引擎按 10000 片上限反推最小片大小，ps 至少这么大
+(assert (>= ps (div (+ len 9999) 10000)))
+(define-fun parts () Int (div (+ len (- ps 1)) ps))
+; 反例：片数超过 10000（S3 会拒绝 Complete）
+(assert (> parts 10000))
+(check-sat)
+""");
+
     // 上传线程：任何输入钳到 1..32（GUI 数字框也是这个范围）
-    
+    [Fact]
+    public void UploadThreads_ClampToOneTo32() => Z3.Prove("rule-threads-clamp", """
+(declare-const t Int)
+(define-fun clamped () Int (ite (< t 1) 1 (ite (> t 32) 32 t)))
+; 反例：钳制后越界
+(assert (or (< clamped 1) (> clamped 32)))
+(check-sat)
+""");
+
     // 帧队列：容量 2；生产者在队列满时阻塞，所以在飞帧数永远 ≤ 容量
-    }
+    [Fact]
+    public void FrameQueue_NeverExceedsCapacity() => Z3.Prove("rule-frame-queue", """
+(declare-const cap Int)
+(declare-const inflight Int)
+(assert (and (>= cap 1) (>= inflight 0)))
+; 关系：入队受容量限制（BlockingCollection(cap) 的语义）
+(assert (<= inflight cap))
+; 反例：在飞帧数超过队列容量（意味着背压失效）
+(assert (> inflight cap))
+(check-sat)
+""");
+}

@@ -53,6 +53,21 @@ for ($i = 1; $i -le $Attempts; $i++) {
 
 if (-not $ok) { Write-Host 'PUBLISH FAILED' -ForegroundColor Red; exit 1 }
 
+# CLI 单独发布一个控制台程序（GUI 不再承载任何命令行入口，永不会弹窗）
+$cliArgs = @(
+  'publish', (Join-Path $root 'Cli/FolderArchiver.Cli.csproj'), '-c', $Configuration, '-r', $Runtime,
+  '--self-contained', 'true', '--nologo',
+  '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:EnableCompressionInSingleFile=true',
+  '-p:DebugType=None', '-p:DebugSymbols=false', '-p:AllowedReferenceRelatedFileExtensions=none',
+  '-o', $Output
+)
+if ($Version) { $cliArgs += ('-p:Version=' + $Version) }
+Write-Host '== publish CLI' -ForegroundColor Cyan
+& dotnet @cliArgs 2>&1 | Out-Host
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $Output 'FolderArchiver.Cli.exe'))) {
+  Write-Host 'PUBLISH FAILED（CLI）' -ForegroundColor Red; exit 1
+}
+
 # 产物体检：必须有 exe、必须有 bin\tar.exe / bin\zstd.exe、不能有 pdb
 $fail = 0
 if (-not (Test-Path $exe)) { Write-Host '  缺 FolderArchiver.exe' -ForegroundColor Red; $fail++ }

@@ -94,7 +94,7 @@ public sealed class Job : IDisposable
     internal bool WantManifest;
     internal ManifestFormat MfFormat = ManifestFormat.Txt;
     internal string SrcFull = "";
-    internal string[] Excludes;
+    internal List<string> IgnoredRoots = new();   // .gitignore 过滤出的最外层被忽略路径
     internal int Level, Threads;
     internal int ShardUsed = 1;
     internal string S3Key;
@@ -228,9 +228,11 @@ public static partial class Engine
         public List<string>? Rels;      // 一次遍历就把清单收下来，别为分片再走一遍目录树
         public long BigBytes;           // ≥8 MiB 的文件占了多少字节（决定值不值得并行分片）
     public long Dirs;               // 目录数（tar 会把目录算成一个条目，流水的清单只有文件）
+    public List<string> Unsafe = new();
+    public List<string> IgnoredRoots = new();   // 最外层被 .gitignore 忽略的路径（形状：bin、sub/tmp）
     }
 
-    public static SourceScan ScanSource(string root, string[] skip, int maxEmoji = 20, List<string>[]? shardLists = null,
+    public static SourceScan ScanSource(string root, Func<string, bool, bool>? ignore = null, int maxEmoji = 20, List<string>[]? shardLists = null,
                                         bool collect = false)
     {
         var scan = new SourceScan();
@@ -243,11 +245,19 @@ public static partial class Engine
             foreach (var info in new DirectoryInfo(root).EnumerateFileSystemInfos("*", opt))
             {
                 var rel = Path.GetRelativePath(root, info.FullName);
-                if (skip != null && skip.Length > 0 && skip.Any(s => rel.StartsWith(s, StringComparison.OrdinalIgnoreCase))) continue;
+                // 统一成 '/'（.gitignore 语义与 tar 的参数都用正斜杠）
+                var relNorm = rel.Replace('\\', '/');
+                if (ignore != null && ignore(relNorm, info is DirectoryInfo))
+                {
+                    // 只记“最外层被忽略的路径”：tar 侧用它做 --exclude，子项不必再列
+                    if (!PathRules.UnderAnyRoot(relNorm, scan.IgnoredRoots)) scan.IgnoredRoots.Add(relNorm);
+                    continue;
+                }
 
                 // bsdtar 把路径转 wchar_t 失败时会**崩溃**（实测 0xC0000005），
                 // 所以先把「当前代码页表示不了」的名字挑出来：emoji 在任何代码页都不行，中文在 1252 下也不行
                 if (scan.NonBmp.Count < maxEmoji && HasNonBmp(rel)) scan.NonBmp.Add(rel);
+                if (scan.Unsafe.Count < 20 && !AnsiSafe(rel)) scan.Unsafe.Add(rel);
 
                 if (info is FileInfo fi)
                 {
@@ -363,11 +373,6 @@ public static partial class Engine
         t.Start();
         return t;
     }
-
-    static string[] SplitExcludes(string s) =>
-        string.IsNullOrWhiteSpace(s) ? Array.Empty<string>() :
-        s.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).Where(x => x.Length > 0).ToArray();
-
 
     static void AttachMonitor(Job job, bool toS3, bool staged, string pendingPart, string pendingFinal, IProgress<JobState>? progress = null)
     {

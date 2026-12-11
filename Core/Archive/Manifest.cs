@@ -77,7 +77,7 @@ public static class Manifest
         catch { return ""; }
     }
 
-    public static (List<ManifestFile> files, bool truncated, long bytes) Scan(string root, string[] excludes)
+    public static (List<ManifestFile> files, bool truncated, long bytes) Scan(string root, IReadOnlyList<string> ignores)
     {
         var list = new List<ManifestFile>();
         long total = 0;
@@ -88,7 +88,7 @@ public static class Manifest
             foreach (var f in Directory.EnumerateFiles(root, "*", opt))
             {
                 var rel = Path.GetRelativePath(root, f);
-                if (excludes != null && excludes.Any(x => rel.StartsWith(x, StringComparison.OrdinalIgnoreCase))) continue;
+                    if (PathRules.UnderAnyRoot(rel, ignores)) continue;   // 按路径段匹配："bin" 不该吃掉 "binary.txt"
                 var fi = new FileInfo(f);
                 total += fi.Length;
                 if (list.Count >= MaxFiles) { trunc = true; continue; }
@@ -101,7 +101,7 @@ public static class Manifest
     }
 
     public static ArchiveManifest Create(string src, string archiveFile, long bytes, long entries,
-                                         int level, int threads, string[] excludes, int volumeMb, IReadOnlyList<string> volumes)
+                                         int level, int threads, IReadOnlyList<string> ignores, int volumeMb, IReadOnlyList<string> volumes)
     {
         var m = new ArchiveManifest
         {
@@ -115,7 +115,7 @@ public static class Manifest
                 VolumeMb = volumeMb,
                 Volumes = volumes?.Count ?? 0,
             },
-            Options = new ManifestOptions { Level = level, Threads = threads, Excludes = (excludes ?? Array.Empty<string>()).ToList() }
+            Options = new ManifestOptions { Level = level, Threads = threads, Excludes = (ignores ?? Array.Empty<string>()).ToList() }
         };
 
         if (volumes != null && volumes.Count > 0)
@@ -132,7 +132,7 @@ public static class Manifest
             m.Archive.Sha256 = Sha256(archiveFile);
         }
 
-        var (files, trunc, total) = Scan(src, excludes ?? Array.Empty<string>());
+        var (files, trunc, total) = Scan(src, ignores ?? Array.Empty<string>());
         m.Files = files;
         m.Truncated = trunc;
         m.SourceFiles = files.Count;
