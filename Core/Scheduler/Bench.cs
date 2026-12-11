@@ -41,7 +41,10 @@ public sealed class BenchData
     /// 没有 src 指纹也能判断「这份基准还能用吗」：有测量时间、没过期、且确实有数据
     public bool Usable() =>
         Error.Length == 0 && MeasuredAt.Length > 0 &&
-        DateTime.TryParse(MeasuredAt, out var dt) &&
+        // 用 InvariantCulture 解析：bench.toml 可能是在别的区域/历法（如 th-TH 佛历、ar-SA 回历）写下的，
+        // 用当前区域解析会得到错年份 → 基准被误判成“过期”
+        DateTime.TryParse(MeasuredAt, System.Globalization.CultureInfo.InvariantCulture,
+                          System.Globalization.DateTimeStyles.RoundtripKind, out var dt) &&
         (DateTime.Now - dt).TotalDays <= Math.Max(1, TtlDays) &&
         (Tau.Count > 0 || Zstd.Count > 0 || TauEff.Count > 0);
 
@@ -268,58 +271,61 @@ public static partial class Bench
             vols[key] = d;
             if (machine.Cores == 0) machine.Cores = d.Cores;
 
-            var inv = System.Globalization.CultureInfo.InvariantCulture;
-            string F(double v) => v.ToString("0.###", inv);
-            string Q(string s) => "\"" + s.Replace("\\", "/") + "\"";
-            var sb = new StringBuilder();
-            sb.AppendLine("# bench.toml — 机器基准（FolderArchiver 生成；删掉这个文件就回退到内置默认值）");
-            sb.AppendLine("# 一台机可以有多份「卷」档案：[bench.volumes.\"C:\"] / \"D:\" / \"unc:host\" …");
-            sb.AppendLine("# 调度器按「源所在的卷」挑对应那份；[learned] 每次作业结束自动回写。");
-            sb.AppendLine();
-            sb.AppendLine("[bench]");
-            sb.AppendLine("cores = " + Math.Max(machine.Cores, d.Cores));
-            sb.AppendLine("ttl_days = " + Math.Max(machine.TtlDays, d.TtlDays));
-            sb.AppendLine("spawn_tar_ms = " + F(d.SpawnTarMs > 0 ? d.SpawnTarMs : machine.SpawnTarMs));
-            sb.AppendLine("spawn_zstd_ms = " + F(d.SpawnZstdMs > 0 ? d.SpawnZstdMs : machine.SpawnZstdMs));
-            sb.AppendLine();
+            // TOML 一律交给 Tomlyn 序列化（手拼 StringBuilder 已删除）：
+            // 键的引号、数字格式、表结构都由轮子保证，跨机器读写一致。
+            var model = new TomlTable();
+            var bench = new TomlTable
+            {
+                ["cores"] = Math.Max(machine.Cores, d.Cores),
+                ["ttl_days"] = Math.Max(machine.TtlDays, d.TtlDays),
+                ["spawn_tar_ms"] = d.SpawnTarMs > 0 ? d.SpawnTarMs : machine.SpawnTarMs,
+                ["spawn_zstd_ms"] = d.SpawnZstdMs > 0 ? d.SpawnZstdMs : machine.SpawnZstdMs,
+            };
+
             var zstdTable = d.Zstd.Count > 0 ? d.Zstd : machine.Zstd;
             if (zstdTable.Count > 0)
             {
-                sb.AppendLine("[bench.zstd]");
+                var z = new TomlTable();
                 foreach (var kv in zstdTable.OrderBy(x => x.Key))
                 {
-                    var st = kv.Value;
-                    sb.AppendLine("lvl" + kv.Key + "_stream_mb_s = " + F(st.StreamMbS));
-                    sb.AppendLine("lvl" + kv.Key + "_lane_mb_s = " + F(st.LaneMbS));
-                    sb.AppendLine("lvl" + kv.Key + "_ratio = " + F(st.Ratio));
+                    z["lvl" + kv.Key + "_stream_mb_s"] = kv.Value.StreamMbS;
+                    z["lvl" + kv.Key + "_lane_mb_s"] = kv.Value.LaneMbS;
+                    z["lvl" + kv.Key + "_ratio"] = kv.Value.Ratio;
                 }
-                sb.AppendLine();
+                bench["zstd"] = z;
             }
 
+            var volumes = new TomlTable();
             foreach (var kv in vols.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
             {
                 var v = kv.Value;
-                sb.AppendLine("[bench.volumes." + Q(kv.Key) + "]");
-                sb.AppendLine("fingerprint = " + Q(v.Fingerprint));
-                sb.AppendLine("measured_at = \"" + v.MeasuredAt + "\"");
-                sb.AppendLine("knee = " + v.Knee);
-                sb.AppendLine();
-                sb.AppendLine("[bench.volumes." + Q(kv.Key) + ".source]");
-                foreach (var t in v.Tau.OrderBy(x => x.Key)) sb.AppendLine("tau_k" + t.Key + "_us = " + F(t.Value));
-                sb.AppendLine("r_seq_mb_s = " + F(v.RSeqMbS));
-                sb.AppendLine();
-                sb.AppendLine("[bench.volumes." + Q(kv.Key) + ".learned]");
-                sb.AppendLine("# k = 分片数，值是端到端每文件耗时（EMA）");
-                sb.AppendLine("runs = " + v.Runs);
-                sb.AppendLine("last_level = " + v.LastLevel);
-                sb.AppendLine("last_shards = " + v.LastShards);
-                foreach (var t in v.TauEff.OrderBy(x => x.Key)) sb.AppendLine("tau_k" + t.Key + "_us = " + F(t.Value));
-                sb.AppendLine();
-            }
+                var src = new TomlTable();
+                foreach (var t in v.Tau.OrderBy(x => x.Key)) src["tau_k" + t.Key + "_us"] = t.Value;
+                src["r_seq_mb_s"] = v.RSeqMbS;
 
-            var dir = Path.GetDirectoryName(benchPath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(benchPath, sb.ToString(), new UTF8Encoding(false));
+                var learned = new TomlTable
+                {
+                    ["runs"] = v.Runs,
+                    ["last_level"] = v.LastLevel,
+                    ["last_shards"] = v.LastShards,
+                };
+                foreach (var t in v.TauEff.OrderBy(x => x.Key)) learned["tau_k" + t.Key + "_us"] = t.Value;
+
+                volumes[kv.Key] = new TomlTable
+                {
+                    ["fingerprint"] = v.Fingerprint,
+                    ["measured_at"] = v.MeasuredAt,
+                    ["knee"] = v.Knee,
+                    ["source"] = src,
+                    ["learned"] = learned,
+                };
+            }
+            if (volumes.Count > 0) bench["volumes"] = volumes;
+            model["bench"] = bench;
+
+            var text = TomlSerializer.Serialize(model, typeof(TomlTable));
+
+            File.WriteAllText(benchPath, text, new UTF8Encoding(false));
         }
         catch { }
     }

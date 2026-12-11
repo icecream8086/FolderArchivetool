@@ -152,8 +152,8 @@ public sealed partial class MainForm : Form
         if (!string.IsNullOrEmpty(faDrop) && File.Exists(faDrop))
         {
             var res = GitIgnoreSupport.Load(faDrop);
-            txtExclude.Text = string.Join(", ", res.Patterns);
-            Log(I18n.T("log.excludeFrom", Path.GetFileName(faDrop), res.Patterns.Count));
+            txtExclude.Text = faDrop;
+            Log(I18n.T("log.excludeFrom", Path.GetFileName(faDrop), res.Rules));
         }
 
         if (int.TryParse(Environment.GetEnvironmentVariable("FA_BAR"), out var faBar))
@@ -354,13 +354,13 @@ public sealed partial class MainForm : Form
             if (paths == null || paths.Length == 0) return;
             var file = paths[0];
             var res = GitIgnoreSupport.Load(file);
-            if (res.Patterns.Count == 0)
+            if (res.Rules == 0)
             {
                 Log(I18n.T("log.warn") + I18n.T("log.noRules", Path.GetFileName(file), string.Join("; ", res.Warnings.Take(2))), Color.DarkOrange);
                 return;
             }
-            box.Text = string.Join(", ", res.Patterns);
-            Log(I18n.T("log.excludeFrom", Path.GetFileName(file), res.Patterns.Count));
+            box.Text = file;
+            Log(I18n.T("log.excludeFrom", Path.GetFileName(file), res.Rules));
             foreach (var w in res.Warnings.Take(3)) Log(I18n.T("log.warn") + w, Color.DarkOrange);
         };
     }
@@ -585,7 +585,7 @@ public sealed partial class MainForm : Form
                         DestDir = dst,
                         Level = Level(),
                         Threads = (int)numThreads.Value,
-                        Excludes = txtExclude.Text,
+                        GitIgnorePath = txtExclude.Text,
                         OutFileName = txtName.Text,
                         VolumeMb = (int)numVol.Value,
                         Manifest = chkManifest.Checked,
@@ -642,7 +642,7 @@ public sealed partial class MainForm : Form
                         Source = src,
                         Level = Level(),
                         Threads = (int)numThreads.Value,
-                        Excludes = txtExcludeUp.Text,
+                        GitIgnorePath = txtExcludeUp.Text,
                         Storage = new Storage(cfg),
                         Key = key,
                         PartMb = partMb,

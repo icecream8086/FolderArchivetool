@@ -51,7 +51,7 @@ public static partial class Engine
         if (!job.WantManifest) return "";
 
         var m = Manifest.Create(job.SrcFull, localBase ?? Path.GetFileName(key ?? ""), job.St.OutBytes, job.St.Entries,
-            job.Level, job.Threads, job.Excludes, job.VolumeMb, localVolumes);
+            job.Level, job.Threads, job.IgnoredRoots, job.VolumeMb, localVolumes);
 
         if (s3VolumeKeys != null && s3 != null)
         {

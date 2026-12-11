@@ -121,7 +121,7 @@ public sealed class NumberBox : Control
     int value;
     Rectangle rUp, rDown;
     int hotPart;
-    string? buf;         // 正在输入的文本；null = 未编辑
+    // 输入缓冲已挪到 NumberEdit（Core），这里不再持有
     bool focused;
 
     public event EventHandler ValueChanged;
@@ -160,13 +160,13 @@ public sealed class NumberBox : Control
     /// 提交编辑：越界就夹到上下限（输入过程中不夹，避免打一半就被改）
     public void Commit()
     {
-        if (buf == null) return;
-        if (int.TryParse(buf.Trim(), out var v)) Value = Math.Max(Minimum, Math.Min(Maximum, v));
-        buf = null;
+        SyncBounds();
+        if (!edit.Commit()) return;
+        value = edit.Value;
         Invalidate();
+        ValueChanged?.Invoke(this, EventArgs.Empty);
     }
-
-    protected override void OnEnter(EventArgs e) { focused = true; buf = value.ToString(); SelectAll(); Invalidate(); base.OnEnter(e); }
+    protected override void OnEnter(EventArgs e) { focused = true; SyncBounds(); edit.BeginEdit(); SelectAll(); Invalidate(); base.OnEnter(e); }
     protected override void OnLeave(EventArgs e) { Commit(); focused = false; Invalidate(); base.OnLeave(e); }
 
     void SelectAll() { /* 全选效果：直接把缓冲区清空，输入即替换 */ }
@@ -174,26 +174,30 @@ public sealed class NumberBox : Control
     protected override bool IsInputKey(Keys keyData)
         => keyData == Keys.Up || keyData == Keys.Down || base.IsInputKey(keyData);
 
-    /// 手输一个字符（供键盘事件与自测复用）
-    public void TypeChar(char c)
+    // 输入逻辑全在 Core 的 NumberEdit 里（纯状态机，可单测）；这里只转事件、画界面
+    readonly NumberEdit edit = new();
+
+    /// 手输一个字符
+    public void TypeChar(char c) => Apply(edit.TypeChar(c), keepBuffer: true);
+
+    public void Backspace() => Apply(edit.Backspace(), keepBuffer: true);
+
+    public bool Editing => edit.Editing;
+
+    void Apply(bool changed, bool keepBuffer)
     {
-        if (!char.IsDigit(c)) return;
-        if (buf == null) buf = "";
-        if (buf.Length >= 4) buf = buf[1..];
-        buf += c;
-        if (int.TryParse(buf, out var v) && v >= Minimum && v <= Maximum) { value = v; ValueChanged?.Invoke(this, EventArgs.Empty); }
+        SyncBounds();
+        if (!keepBuffer) edit.Commit();
+        value = edit.Value;
         Invalidate();
+        if (changed) ValueChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    public void Backspace()
+    void SyncBounds()
     {
-        if (buf != null && buf.Length > 0) buf = buf[..^1];
-        if (string.IsNullOrEmpty(buf)) buf = "0";
-        if (int.TryParse(buf, out var v2) && v2 >= Minimum && v2 <= Maximum) { value = v2; ValueChanged?.Invoke(this, EventArgs.Empty); }
-        Invalidate();
+        edit.Minimum = Minimum;
+        edit.Maximum = Maximum;
     }
-
-    public bool Editing => buf != null;
 
     protected override void OnKeyPress(KeyPressEventArgs e)
     {
@@ -205,23 +209,14 @@ public sealed class NumberBox : Control
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
+        SyncBounds();
         switch (e.KeyCode)
         {
-            case Keys.Up: Value++; buf = null; e.Handled = true; break;
-            case Keys.Down: Value--; buf = null; e.Handled = true; break;
-            case Keys.Back:
-                Backspace();
-                e.Handled = true;
-                break;
-            case Keys.Enter:
-                Commit();
-                e.Handled = true;
-                break;
-            case Keys.Escape:
-                buf = value.ToString();
-                Invalidate();
-                e.Handled = true;
-                break;
+            case Keys.Up: Apply(edit.Step(+1), keepBuffer: false); e.Handled = true; break;
+            case Keys.Down: Apply(edit.Step(-1), keepBuffer: false); e.Handled = true; break;
+            case Keys.Back: Backspace(); e.Handled = true; break;
+            case Keys.Enter: Commit(); e.Handled = true; break;
+            case Keys.Escape: edit.CancelEdit(); value = edit.Value; Invalidate(); e.Handled = true; break;
         }
         base.OnKeyDown(e);
     }
@@ -230,26 +225,17 @@ public sealed class NumberBox : Control
     {
         LayoutRects();
         Focus();
-        if (rUp.Contains(e.Location)) { Value++; buf = null; }
-        else if (rDown.Contains(e.Location)) { Value--; buf = null; }
-        else if (!focused) { buf = value.ToString(); }
+        SyncBounds();
+        if (rUp.Contains(e.Location)) Apply(edit.Step(+1), keepBuffer: false);
+        else if (rDown.Contains(e.Location)) Apply(edit.Step(-1), keepBuffer: false);
+        else if (!focused) { edit.BeginEdit(); value = edit.Value; }
         Invalidate();
         base.OnMouseDown(e);
     }
 
-    protected override void OnMouseMove(MouseEventArgs e)
-    {
-        LayoutRects();
-        int part = rUp.Contains(e.Location) ? 1 : rDown.Contains(e.Location) ? 2 : 0;
-        if (part != hotPart) { hotPart = part; Invalidate(); }
-        base.OnMouseMove(e);
-    }
-
-    protected override void OnMouseLeave(EventArgs e) { hotPart = 0; Invalidate(); base.OnMouseLeave(e); }
-
     protected override void OnMouseWheel(MouseEventArgs e)
     {
-        if (focused) { Value += e.Delta > 0 ? 1 : -1; buf = null; }
+        if (focused) { SyncBounds(); Apply(edit.Step(e.Delta > 0 ? 1 : -1), keepBuffer: false); }
         base.OnMouseWheel(e);
     }
 
@@ -264,7 +250,7 @@ public sealed class NumberBox : Control
         var border = !Enabled ? Theme.P.Border : (focused ? Theme.Accent : (Theme.IsDark ? Color.FromArgb(90, 90, 90) : Color.FromArgb(190, 190, 195)));
         using (var pen = new Pen(border)) g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
 
-        var text = buf ?? value.ToString();
+        var text = edit.Display;
         var textRect = new Rectangle(6, 0, Width - 26, Height);
         TextRenderer.DrawText(g, text, Font, textRect, fg, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 

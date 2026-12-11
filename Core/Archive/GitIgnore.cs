@@ -6,20 +6,26 @@ using MAB.DotIgnore;
 
 namespace FolderArchiver;
 
-/// 读 .gitignore 里的排除规则（MAB.DotIgnore 解析），转成 tar 能用的模式
+/// 排除规则**只支持 .gitignore**（不再有自定义模式）：
+///  - 语义完全交给 MAB.DotIgnore（轮子）：`!` 取反、目录限定 `dir/`、锚定 `/x`、`**` 都按规范来
+///  - 我们用它的 `IsIgnored(rel, isDir)` 做**扫描期过滤**，不再翻译成 tar `--exclude`，
+///    所以不会出现“取反规则被丢掉”的老问题
+///  - 谓词是纯函数 ⇒ 重复应用结果不变（幂等）；同一条路径问两次答案必然一致
 public static class GitIgnoreSupport
 {
     public sealed class Result
     {
-        public List<string> Patterns = new();
-        public List<string> Warnings = new();
-        public int Rules;
         public string File = "";
-        public override string ToString() => $"{Path.GetFileName(File)} · {Rules} 条规则 → {Patterns.Count} 个排除模式";
+        public int Rules;
+        public int Negations;
+        public List<string> Warnings = new();
+        public override string ToString() =>
+            $"{Path.GetFileName(File)} · {Rules} 条规则（含 {Negations} 条取反）";
     }
 
     public static string DefaultPath(string srcDir) => Path.Combine(srcDir, ".gitignore");
 
+    /// 统计/日志用：规则条数与取反条数（不改变匹配行为）
     public static Result Load(string gitignorePath)
     {
         var r = new Result { File = gitignorePath };
@@ -33,34 +39,51 @@ public static class GitIgnoreSupport
         try { list = new IgnoreList(gitignorePath, MatchFlags.NONE); }
         catch (Exception ex) { r.Warnings.Add("解析失败：" + ex.Message); return r; }
 
+        // MAB.DotIgnore 只吃单个文件，不会自动叠加子目录的 .gitignore；
+        // 跨层“最后匹配胜出”需要区分“命中取反”与“完全没命中”，而它的 IsIgnored 只回 bool。
+        // 所以这里**明确不支持嵌套**：探测到就在告警里说清楚，绝不静默按错的规则跑。
+        try
+        {
+            var rootDir = Path.GetDirectoryName(Path.GetFullPath(gitignorePath)) ?? "";
+            if (rootDir.Length > 0 && Directory.Exists(rootDir))
+            {
+                int nested = 0;
+                foreach (var f in Directory.EnumerateFiles(rootDir, ".gitignore", SearchOption.AllDirectories))
+                {
+                    if (string.Equals(Path.GetFullPath(f), Path.GetFullPath(gitignorePath), StringComparison.OrdinalIgnoreCase)) continue;
+                    nested++;
+                    if (nested >= 32) break;
+                }
+                if (nested > 0) r.Warnings.Add(I18n.T("gi.nestedUnsupported", nested));
+            }
+        }
+        catch { }
+
         foreach (var rule in list.Rules)
         {
             var raw = (rule.OriginalPattern ?? "").Trim();
             if (raw.Length == 0 || raw.StartsWith("#")) continue;
             r.Rules++;
-            if (raw.StartsWith("!"))
-            {
-                r.Warnings.Add("跳过取反规则（tar --exclude 不支持）：" + raw);
-                continue;
-            }
-            var p = raw.TrimStart('/').TrimEnd('/');
-            if (p.Length == 0) continue;
-            if (!r.Patterns.Contains(p)) r.Patterns.Add(p);
+            if (raw.StartsWith("!")) r.Negations++;
         }
         return r;
     }
 
-    /// 给定相对路径判断是否被忽略（留给以后做“文件级过滤”用）
-    public static Func<string, bool, bool> Matcher(string gitignorePath)
+    /// 过滤谓词（纯函数）：给定相对路径与是否目录，返回是否被忽略。
+    /// 没有可用文件时返回 null（= 不过滤），调用方据此跳过整段逻辑。
+    public static Func<string, bool, bool>? Filter(string gitignorePath)
     {
-        try
+        if (string.IsNullOrWhiteSpace(gitignorePath) || !File.Exists(gitignorePath)) return null;
+        IgnoreList list;
+        try { list = new IgnoreList(gitignorePath, MatchFlags.NONE); }
+        catch { return null; }
+        return (rel, isDir) =>
         {
-            var list = new IgnoreList(gitignorePath, MatchFlags.NONE);
-            return (rel, isDir) =>
-            {
-                try { return list.IsIgnored(rel.Replace('\\', '/'), isDir); } catch { return false; }
-            };
-        }
-        catch { return (_, _) => false; }
+            try { return list.IsIgnored(rel.Replace('\\', '/'), isDir); }
+            catch { return false; }
+        };
     }
+
+    /// 兼容旧调用点
+    public static Func<string, bool, bool> Matcher(string gitignorePath) => Filter(gitignorePath) ?? ((_, _) => false);
 }

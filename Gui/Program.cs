@@ -8,10 +8,6 @@ namespace FolderArchiver;
 
 static class Program
 {
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool AttachConsole(int dwProcessId);
-    const int ATTACH_PARENT_PROCESS = -1;
-
     // Win11：让原生控件（滚动条/标签条/编辑框边框）进深色模式
     [DllImport("uxtheme.dll", EntryPoint = "#135", SetLastError = true)]
     static extern int SetPreferredAppMode(int appMode);
@@ -35,17 +31,6 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
-        if (args.Length > 0 && (args[0] == "--cli" || args[0] == "/cli"))
-        {
-            AttachConsole(ATTACH_PARENT_PROCESS);
-            try { AppLog.Init(Settings.LoadLog()); AppLog.Info("CLI 启动：" + string.Join(" ", args)); } catch { }
-            if (args.Length > 1 && args[1] == "numtest") return SelfTest.RunNumTest();
-            WarnOnKeyDrift();
-            var code = Cli.Run(args.Skip(1).ToArray());
-            Console.Out.Flush();
-            return code;
-        }
-
         AppDomain.CurrentDomain.UnhandledException += (s, e) =>
         {
             try { File.AppendAllText(CrashLog, DateTime.Now + " UNHANDLED: " + e.ExceptionObject + Environment.NewLine); } catch { }

@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>FolderArchiver.Cli</AssemblyName>
+    <RootNamespace>FolderArchiver</RootNamespace>
+    <!-- 单独的控制台程序：GUI 进程不再承载任何命令行入口，永远不会弹窗 -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Core\FolderArchiver.Core.csproj" />
+  </ItemGroup>
+
+  <!-- CLI 是独立进程：它自己的 bin\ 里也要有 tar/zstd（运行时按 exe 目录查找） -->
+  <Target Name="CopyRuntimeAssets" AfterTargets="Publish;Build">
+    <Copy SourceFiles="..\Gui\assets\zstd.exe;..\Gui\assets\tar.exe" DestinationFolder="$(PublishDir)bin" SkipUnchangedFiles="true" Condition="'$(PublishDir)' != ''" />
+    <Copy SourceFiles="..\Gui\assets\zstd.exe;..\Gui\assets\tar.exe" DestinationFolder="$(OutDir)bin" SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>

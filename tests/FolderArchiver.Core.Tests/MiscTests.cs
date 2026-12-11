@@ -89,14 +89,18 @@ public class MiscTests
     }
 
     [Fact]
-    public void GitIgnore_ParsesPatterns()
+    public void GitIgnore_CountsRulesIncludingNegations()
     {
         using var tmp = new TempDir();
         var gi = tmp.Write(".gitignore", "bin/\n*.log\n# comment\n!keep.log\n");
         var result = GitIgnoreSupport.Load(gi);
-        Assert.NotEmpty(result.Patterns);
-        Assert.Contains(result.Patterns, p => p.Contains("bin"));
-        Assert.Contains(result.Patterns, p => p.Contains(".log"));
+        Assert.Equal(3, result.Rules);            // bin/ + *.log + !keep.log（注释不算）
+        Assert.Equal(1, result.Negations);
+
+        var filter = GitIgnoreSupport.Filter(gi)!;
+        Assert.True(filter("bin", true));          // 目录被忽略
+        Assert.True(filter("a.log", false));
+        Assert.False(filter("keep.log", false));   // 取反规则生效（轮子保证）
     }
 
     [Fact]

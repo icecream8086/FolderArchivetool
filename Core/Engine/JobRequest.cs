@@ -10,8 +10,7 @@ public sealed record ArchiveRequest
     public string? DestDir { get; init; }                 // null = 上传到对象存储
     public int Level { get; init; } = 3;                  // <0 = 自动
     public int Threads { get; init; }                     // 0 = 全部核心
-    public string? Excludes { get; init; }                // 逗号/分号分隔
-    public IEnumerable<string>? ExtraExcludes { get; init; }  // .gitignore 等
+    public string? GitIgnorePath { get; init; }           // 排除规则唯一来源：.gitignore（自定义模式已移除）
     public Storage? Storage { get; init; }
     public string? Key { get; init; }
     public int PartMb { get; init; }

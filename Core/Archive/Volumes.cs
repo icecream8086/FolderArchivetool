@@ -123,7 +123,15 @@ public sealed class ConcatStream : Stream
 
 public static class Volumes
 {
-    static readonly Regex VolRx = new(@"\.(\d{3})$", RegexOptions.Compiled);
+    // 3 位起步：卷号过 999 会变成 .1000，仍然要认（1 MiB 分卷时 1 GiB 就有 1024 卷）
+    static readonly Regex VolRx = new(@"\.(\d{3,})$", RegexOptions.Compiled);
+
+    /// 卷号（解析失败给最大值，排到最后）
+    public static int VolIndexOf(string path)
+    {
+        var m = VolRx.Match(Path.GetFileName(path));
+        return m.Success && int.TryParse(m.Groups[1].Value, out var n) ? n : int.MaxValue;
+    }
 
     public static bool LooksLikeVolume(string path) => VolRx.IsMatch(path);
 
@@ -136,7 +144,7 @@ public static class Volumes
         var baseName = VolRx.Replace(Path.GetFileName(anyPath), "");
         var list = Directory.EnumerateFiles(dir, baseName + ".*")
             .Where(f => VolRx.IsMatch(f))
-            .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(VolIndexOf)          // 数字序：.999 < .1000（字符串序会反过来）
             .ToList();
         return list.Count > 0 ? list : new List<string> { anyPath };
     }
