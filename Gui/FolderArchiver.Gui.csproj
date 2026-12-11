@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>FolderArchiver</AssemblyName>
+    <RootNamespace>FolderArchiver</RootNamespace>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <NoWarn>$(NoWarn);WFO1000;WFO2000;WFO5001;CS8618;CS8625</NoWarn>
+    <PublishReadyToRun>true</PublishReadyToRun>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Core\FolderArchiver.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Update="archiver.toml" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update=".env.example" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <Target Name="CopyRuntimeAssets" AfterTargets="Publish;Build">
+    <Copy SourceFiles="assets\zstd.exe;assets\tar.exe" DestinationFolder="$(PublishDir)bin" SkipUnchangedFiles="true" Condition="'$(PublishDir)' != ''" />
+    <Copy SourceFiles="assets\zstd.exe;assets\tar.exe" DestinationFolder="$(OutDir)bin" SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>

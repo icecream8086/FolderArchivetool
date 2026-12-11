@@ -1,0 +1,71 @@
+# FolderArchiver —— 配置（tar.zst 归档 / 解包 / 对象存储）
+# 凭据不写这里：优先读环境变量，找不到再读同目录 .env
+#   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN / AWS_REGION
+#
+# ── 路径约定（都是默认值，下面各段也能改成别的）──────────────────────────────
+#   配置      <exe 目录>\archiver.toml、.env          ← 跟着 exe 走，别用绝对路径搬走它
+#   机器基准  %LOCALAPPDATA%\FolderArchiver\bench.toml ← 一台机一份，不跟着 exe 到处放
+#   日志      <exe 目录>\logs\FolderArchiver.log       ← 按天轮转，默认留 7 份
+#   缓存      %TEMP%\                                  ← fa-shard-* / fa-up / fa-* / fa-bench
+#   相对路径按 exe 目录解析；%VAR% 会按环境变量展开（%TEMP% / %LOCALAPPDATA% …）
+
+[ui]
+# auto | zh | en
+language   = "auto"
+# auto（跟随 Windows 浅色/深色）| light | dark
+theme      = "auto"
+# 字号缩放：0.9 小 / 1.0 标准 / 1.15 大
+font_scale = 1.0
+# 归档档案格式：txt（默认，人看）| json（机器读）| both
+manifest_format = "txt"
+# 解包方式：single | parallel | auto（有分段信息才并行）
+extract = "auto"
+# tar 调度方式：single（单车道）| fair（固定按线程数并行）| auto（按 bench.toml + 自学习调度）
+# 默认不写这行 = single；一旦有可用的 bench.toml，启动会自动切到 auto（用户手选过就不再覆盖）
+# pack = "auto"
+
+[bench]
+# 机器基准（「测机器」/ --cli benchmark 生成）的落点；删掉 bench.toml 就回退内置默认值
+path = "%LOCALAPPDATA%/FolderArchiver/bench.toml"
+
+[cache]
+# 分片 / 暂存的统一缓存目录（默认 %TEMP%，即 C:\Users\<你>\AppData\Local\Temp）
+# 下面四类产物都建在这里，完工自动清理：
+#   fa-shard-<时间戳>\  unit 临时 tar + 清单（打完即删）
+#   fa-up\<key>\        对象存储暂存与断点续传状态（.upstate / volstate.json，成功后保留供续传）
+#   fa-<时间戳>\        目标在源目录内时的 .part 暂存
+#   fa-bench\           「测机器」的样本 tar（测完即删）
+dir = "%TEMP%"
+
+[log]
+# 日志级别：Verbose | Debug | Information | Warning | Error | Fatal（只在 toml 里配，界面没有开关）
+level    = "Information"
+# 输出位置：默认 <exe 目录>\logs\FolderArchiver.log（自动创建）；留空 = 不写文件
+path     = "logs/FolderArchiver.log"
+# 轮转：hour | day | month | size | none
+rolling  = "day"
+# rolling = size 时单片上限（MiB）
+max_mb   = 10
+# 保留多少个历史文件（0 = 不限）
+retained = 7
+
+[s3]
+# 选哪个 profile（下面 [s3.profiles.<名字>]）
+active = "rustfs-9200"
+# 上传分片大小（MiB）：越大 → PUT 次数越少 → A 操作越省钱；1 次 PUT 最少 5 MiB
+part_size_mb = 8
+
+[s3.profiles.rustfs-9200]
+endpoint   = "http://192.168.2.2:9200"   # RustFS 的 S3 API（Windows/局域网侧）
+region     = "us-east-1"
+bucket     = "tarzst"
+prefix     = "archives/"
+path_style = true                        # IP 端点用路径风格（OpenDAL 中即关闭 virtual-host）
+
+# 备用：云端 S3 / 其它实现，改 active 即可切换
+[s3.profiles.example-aws]
+endpoint   = "https://s3.us-east-1.amazonaws.com"
+region     = "us-east-1"
+bucket     = "my-bucket"
+prefix     = "backup/"
+path_style = false

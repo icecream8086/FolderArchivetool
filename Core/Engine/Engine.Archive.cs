@@ -1,0 +1,320 @@
+using System;
+using System.Diagnostics;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+
+namespace FolderArchiver;
+
+public static partial class Engine
+{
+    /// 一次归档请求的上下文：阶段之间只传它，替代原来的 20 多个局部变量
+    sealed class ArchiveCtx
+    {
+        public bool ToS3, ToMp, Staged, Pipelined, Resume;
+        public double EstSec;                                  // 预计 tar 时长（用于对照实际）
+        public int Level, Threads, VolumeMb, ShardCount;
+        public string SrcFull = "", Parent = "", Leaf = "", Stamp = "";
+        public string FileName = "", Key = "", PendingPart = "", PendingFinal = "";
+        public string TarWorkDir = "";
+        public string[] Excludes = Array.Empty<string>();
+        public string[] ZstdArgs = Array.Empty<string>();
+        public List<string> TarArgs = new();
+        public List<string>[]? Units;
+        public long TotalBytes, TotalFiles;
+    }
+
+    // ---------------- 归档（编排） ----------------
+    public static Job StartArchive(ArchiveRequest r, IProgress<JobState>? progress = null)
+    {
+        var ctx = new ArchiveCtx { ToS3 = r.Storage != null, VolumeMb = Math.Max(0, r.VolumeMb), Threads = r.Threads };
+        ctx.ToMp = ctx.ToS3 && r.Multipart;
+
+        var job = new Job { Kind = ctx.ToMp ? "archiveS3Mp" : (ctx.ToS3 ? "archiveS3" : "archive") };
+        PlanArchive(job, ctx, r.Source, r.Level, r.Threads, r.Excludes, r.ExtraExcludes, r.Pack, r.Shards, r.VolumeMb);
+        ApplyJobOptions(job, ctx, r.OutFileName, r.Manifest, r.ManifestFormat, r.Key);
+
+        if (PrepareSink(job, ctx, r.Storage, r.DestDir, r.Key, r.OutFileName))
+        {
+            HookupResume(job, ctx, r.Storage!, r.PartMb, r.UpThreads, progress);   // 可续传：直接接上传
+            return job;
+        }
+
+        BuildTarArgs(ctx, r.IncludeTopDir);
+        OpenPartStream(job, ctx, r.Storage);
+        RunPacker(job, ctx, r.Storage, r.PartMb, r.IncludeTopDir);
+
+        job.Complete = MakeArchiveComplete(job, ctx, r.Storage, r.Key, r.PartMb, r.UpThreads);
+        AttachMonitor(job, ctx.ToS3, ctx.Staged, ctx.PendingPart, ctx.PendingFinal, progress);
+        return job;
+    }
+
+    /// 阶段一：扫描 + 调度决策（含分片/unit 划分、名字、日志）
+    static void PlanArchive(Job job, ArchiveCtx ctx, string src, int level, int threads, string? excludes,
+                            IEnumerable<string>? extraExcludes, string? pack, int shards, int volumeMb)
+    {
+        ctx.SrcFull = Path.GetFullPath(src).TrimEnd('\\');
+        ctx.Parent = Path.GetDirectoryName(ctx.SrcFull) ?? "";
+        ctx.Leaf = Path.GetFileName(ctx.SrcFull) ?? "";
+        if (string.IsNullOrEmpty(ctx.Parent) || string.IsNullOrEmpty(ctx.Leaf))
+            throw new InvalidOperationException(I18n.T("e.rootNotSupported"));
+        if (HasNonBmp(ctx.Leaf)) throw new InvalidOperationException(I18n.T("e.emojiLeaf"));
+
+        ctx.Excludes = SplitExcludes(excludes ?? "").Concat(extraExcludes ?? Enumerable.Empty<string>())
+                                              .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+
+        // 一次遍历拿总数 + 清单（后面按 unit 轮转分配，不再走第二遍目录树）
+        var scan = ScanSource(ctx.SrcFull, ctx.Excludes, 20, null, collect: true);
+        job.ScannedFiles = scan.Files;
+
+        int cap = threads > 0 ? threads : Environment.ProcessorCount;
+        var bench = Bench.LoadFor(ctx.SrcFull);
+        var plan = Planner.Create(scan, level, threads, ctx.SrcFull, cap, bench, pack ?? "single");
+
+        ctx.ShardCount = plan.ShardCount;
+        if (shards > 0) ctx.ShardCount = shards;                                  // 显式 --shards 覆盖
+        if (ctx.ShardCount > 1 && scan.Files < 500) ctx.ShardCount = 1;           // 文件太少并行没意义
+        if (ctx.ToS3 && !ctx.ToMp && volumeMb == 0 && ctx.ShardCount > 1)
+        {
+            // 纯流式上传没有 sink 可以喂帧（UI 也禁止这种组合）
+            ctx.ShardCount = 1;
+            AppLog.Info(I18n.T("e.streamNoShard"));
+        }
+        job.ShardUsed = ctx.ShardCount;
+        job.PackMode = pack ?? "single";
+        ctx.Level = level = plan.Level;
+        ctx.EstSec = plan.EstTarSec;
+        ctx.TotalBytes = scan.Bytes;
+        ctx.TotalFiles = scan.Files;
+
+        int unitCount = Math.Max(ctx.ShardCount, plan.Units);
+        if (unitCount > 1 && scan.Rels != null)
+        {
+            ctx.Units = Enumerable.Range(0, unitCount).Select(_ => new List<string>()).ToArray();
+            for (int i = 0; i < scan.Rels.Count; i++) ctx.Units[i % unitCount].Add(scan.Rels[i]);
+            scan.Rels = null;                                                      // 分完即释放
+        }
+        job.St.TotalBytes = scan.Bytes;
+        string avg = scan.Files > 0 ? Fmt.Human(scan.Bytes / scan.Files) : "0 B";
+        AppLog.Info(I18n.T("e.planLog", scan.Files, Fmt.Human(scan.Bytes), avg, level)
+            + (ctx.ShardCount > 1 ? I18n.T("e.planShardBenefit", ctx.ShardCount) : "")
+            + (plan.Reason.Length > 0 ? I18n.T("e.planReason", plan.Reason) : ""));
+        string decision = I18n.T("bench.decision", plan.TauUs, plan.K, plan.EstTarSec, ctx.ShardCount, bench.Runs);
+        AppLog.Info(decision);
+        int unitsPlanned = Math.Max(ctx.ShardCount, plan.Units);
+        string mode = unitsPlanned > 1 ? I18n.T("ui.modePipe") : I18n.T("ui.modeSingle");
+        string why = plan.Reason.Length > 0 ? " · " + plan.Reason : "";
+        AppLog.UiLine(I18n.T("ui.decision", plan.TauUs, plan.K, mode, ctx.ShardCount, unitsPlanned,
+            plan.EstTarSec.ToString("0.0"), level) + why);
+        job.PlanNote = I18n.T("e.plan", scan.Files, avg, level)
+                     + (ctx.ShardCount > 1 ? I18n.T("e.planShard", ctx.ShardCount) : "")
+                     + I18n.T("e.planReason", decision);
+    }
+
+    /// 阶段二：把参数落到 Job 上（名字、档案格式）
+    static void ApplyJobOptions(Job job, ArchiveCtx ctx, string? outFileName, bool manifest, string? manifestFormat, string? key)
+    {
+        ctx.Stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+        ctx.FileName = ctx.Leaf + "_" + ctx.Stamp + ".tar.zst";
+        if (!string.IsNullOrWhiteSpace(outFileName))
+        {
+            var n = Path.GetFileName(outFileName.Trim());
+            if (string.IsNullOrWhiteSpace(n)) throw new InvalidOperationException(I18n.T("e.nameEmpty"));
+            if (!n.EndsWith(".tar.zst", StringComparison.OrdinalIgnoreCase) && !n.EndsWith(".zst", StringComparison.OrdinalIgnoreCase))
+                n += ".tar.zst";
+            ctx.FileName = n;
+        }
+        job.VolumeMb = ctx.VolumeMb;
+        job.WantManifest = manifest;
+        job.MfFormat = string.Equals(manifestFormat, "json", StringComparison.OrdinalIgnoreCase) ? ManifestFormat.Json
+                     : string.Equals(manifestFormat, "both", StringComparison.OrdinalIgnoreCase) ? ManifestFormat.Both
+                     : ManifestFormat.Txt;
+        job.SrcFull = ctx.SrcFull;
+        job.Excludes = ctx.Excludes;
+        job.Level = ctx.Level;
+        job.Threads = ctx.Threads;
+        job.S3Key = key ?? "";
+    }
+
+    /// 阶段三：决定产物落到哪（S3 暂存 / 可续传检测 / 本地目标 / 目标在源内时的暂存）
+    /// 返回 true 表示「可续传」，调用方接上传即可
+    static bool PrepareSink(Job job, ArchiveCtx ctx, Storage? s3, string? destDir, string? key, string? outFileName)
+    {
+        if (ctx.ToS3)
+        {
+            // key 一律是「逻辑 key」（不带 prefix）：前缀只由 S3Config.ObjectKey() 决定，
+            // 两个 SDK 各自拼前缀曾导致 archives/archives/ 分裂
+            ctx.Key = string.IsNullOrEmpty(key) ? ctx.FileName : key.TrimStart('/');
+            ctx.PendingFinal = "s3://" + s3!.Config.Bucket + "/" + s3.Config.ObjectKey(ctx.Key);
+            if (!ctx.ToMp && ctx.VolumeMb == 0) return false;      // 纯流式：没有本地暂存
+
+            // 分片 / 分卷必须落本地：分片要按片续传，分卷要知道每卷边界（压缩流无法回放）
+            var safe = new string(ctx.Key.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c).ToArray()).Replace('/', '_');
+            job.MpDir = Path.Combine(Settings.CacheRoot(), "fa-up", safe);
+            Directory.CreateDirectory(job.MpDir);
+
+            var hasState = Directory.EnumerateFiles(job.MpDir, "*.upstate").Any()
+                           || File.Exists(Path.Combine(job.MpDir, "volstate.json"));
+            if (hasState && ctx.VolumeMb > 0)
+            {
+                var vols = VolumeFiles(job.MpDir);
+                if (vols.Count > 0)
+                {
+                    job.ResumeVolumes = vols.Select(v => v.path).ToList();
+                    job.VolBaseName = vols[0].baseName;
+                    ctx.PendingPart = vols[0].path;
+                    job.Kind = "archiveS3MpResume";
+                    job.Final = ctx.PendingFinal;
+                    job.DisplaySource = ctx.SrcFull;
+                    AppLog.Info(I18n.T("e.resumeVolumes", vols.Count));
+                    ctx.Resume = true;
+                    return true;
+                }
+                hasState = false;
+            }
+            else if (hasState)
+            {
+                var resume = Directory.EnumerateFiles(job.MpDir, "*.tar.zst")
+                                      .FirstOrDefault(f => File.Exists(f + ".upstate"));
+                if (resume != null)
+                {
+                    ctx.PendingPart = resume;
+                    job.ResumedFile = resume;
+                    job.Kind = "archiveS3MpResume";
+                    job.Final = ctx.PendingFinal;
+                    job.DisplaySource = ctx.SrcFull;
+                    AppLog.Info(I18n.T("e.resumeUpstate"));
+                    ctx.Resume = true;
+                    return true;
+                }
+                hasState = false;
+            }
+
+            if (!hasState)
+            {
+                // 干净开始：清掉上次残留，避免新旧混在一起
+                try { foreach (var f in Directory.EnumerateFiles(job.MpDir)) File.Delete(f); } catch { }
+                ctx.PendingPart = Path.Combine(job.MpDir, ctx.FileName);
+            }
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(destDir)) throw new InvalidOperationException(I18n.T("e.pickDest"));
+        Directory.CreateDirectory(destDir);
+        var destFull = Path.GetFullPath(destDir).TrimEnd('\\');
+        ctx.PendingFinal = Path.Combine(destFull, ctx.FileName);
+        ctx.Staged = destFull.StartsWith(ctx.SrcFull + "\\", StringComparison.OrdinalIgnoreCase);
+        ctx.PendingPart = ctx.Staged
+            ? Path.Combine(Settings.CacheRoot(), "fa-" + ctx.Stamp, ctx.FileName + ".part")
+            : ctx.PendingFinal;
+        if (ctx.Staged) Directory.CreateDirectory(Path.GetDirectoryName(ctx.PendingPart)!);
+        return false;
+    }
+
+    /// 可续传：挂上传收尾与监控，不重新打包
+    static void HookupResume(Job job, ArchiveCtx ctx, Storage s3, int partMb, int upThreads, IProgress<JobState>? progress)
+    {
+        job.St.TotalBytes = job.ResumeVolumes != null
+            ? job.ResumeVolumes.Sum(f => new FileInfo(f).Length)
+            : new FileInfo(ctx.PendingPart).Length;
+        job.Complete = MakeMpComplete(job, s3, ctx.Key, partMb, upThreads, ctx.PendingPart, ctx.PendingFinal, ctx.ToMp);
+        AttachMonitor(job, true, false, ctx.PendingPart, ctx.PendingFinal, progress);
+    }
+
+    /// 阶段四：tar 参数（单流用；流水只取 --exclude 那几条）
+    static void BuildTarArgs(ArchiveCtx ctx, bool includeTopDir)
+    {
+        ctx.TarArgs = new List<string> { "-cf", "-", "-v" };
+        foreach (var e in ctx.Excludes)
+        {
+            var rel = e.Replace('\\', '/');
+            if (includeTopDir && !rel.StartsWith(ctx.Leaf + "/")) rel = ctx.Leaf + "/" + rel;
+            ctx.TarArgs.Add("--exclude=" + rel);
+        }
+        ctx.TarWorkDir = includeTopDir ? ctx.Parent : ctx.SrcFull;
+        ctx.TarArgs.Add(includeTopDir ? ctx.Leaf : ".");
+        ctx.ZstdArgs = new[] { "--no-progress", "-T" + ctx.Threads, "-" + ctx.Level, "-c" };
+    }
+
+    /// 阶段五：打开 sink（分卷 writer / 普通文件；纯流式上传没有本地 sink）
+    static void OpenPartStream(Job job, ArchiveCtx ctx, Storage? s3)
+    {
+        job.Final = ctx.PendingFinal;
+        job.DisplaySource = ctx.SrcFull;
+        AppLog.Info(I18n.T("e.archiveStart", job.Kind, ctx.SrcFull, ctx.PendingFinal, ctx.Level, ctx.Threads, job.VolumeMb, job.WantManifest));
+
+        if (ctx.VolumeMb > 0) job.Stream.PartVol = new VolumeWriter(ctx.PendingPart, ctx.VolumeMb * 1024L * 1024L);
+        else if (!ctx.ToS3 || ctx.ToMp) job.Stream.Part = File.Create(ctx.PendingPart);
+        if (job.Stream.PartVol != null) job.Stream.Part = job.Stream.PartVol;
+    }
+
+    /// 阶段六：真正干活（车道流水 / 单流三段），并把两端接好
+    static void RunPacker(Job job, ArchiveCtx ctx, Storage? s3, int partMb, bool includeTopDir)
+    {
+        job.PackStartTs = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (ctx.Units != null && job.Stream.Part != null)
+        {
+            job.Pipe.Dir = Path.Combine(Settings.CacheRoot(), "fa-shard-" + ctx.Stamp);
+            Directory.CreateDirectory(job.Pipe.Dir);
+            CleanStaleShards(job.Pipe.Dir);                       // 被 kill 的旧作业留下的临时片
+            int lanes = Math.Min(ctx.ShardCount, ctx.Units.Length);
+            int compLanes = Math.Clamp(Math.Min(4, ctx.Units.Length), 1, 4);
+            AppLog.Info(I18n.T("e.pipeLanes", lanes, compLanes, ctx.Units.Length));
+            job.PlanNote += I18n.T("e.parallelOn", ctx.Units.Length);
+            AppLog.Info(I18n.T("e.parallelStart", ctx.Units.Length, job.Pipe.Dir));
+            PackPipeline(job, ctx.Units, ctx.TarWorkDir,
+                         ctx.TarArgs.Where(x => x.StartsWith("--exclude=")).ToArray(),
+                         includeTopDir ? ctx.Leaf + "\\" : "", lanes, compLanes, ctx.Level, job.Stream.Part,
+                         ctx.TotalBytes, ctx.TotalFiles, ctx.EstSec);
+            ctx.Pipelined = true;
+            return;
+        }
+
+        // 单流：tar | zstd | (落盘 / 上传)
+        AppLog.UiLine(I18n.T("ui.streamMode"));
+        job.Stream.Zstd = Start(ZstdExe(), ctx.ZstdArgs, null, true, true, true);
+        job.Stream.Tar = Start(TarExe(), ctx.TarArgs, ctx.TarWorkDir, true, true);
+        job.Stream.P1 = Copy(job.Stream.Tar.StandardOutput.BaseStream, job.Stream.Zstd.StandardInput.BaseStream, job.St, true, job.Warn);
+        job.Stream.L1 = Lines(job.Stream.Tar.StandardError, job.St, job.Warn);
+        job.Stream.L2 = Lines(job.Stream.Zstd.StandardError, job.St, job.Warn);
+
+        if (ctx.ToMp || ctx.VolumeMb > 0)
+        {
+            job.Stream.P2 = Copy(job.Stream.Zstd.StandardOutput.BaseStream, job.Stream.Part!, job.St, false, job.Warn);
+        }
+        else if (ctx.ToS3)
+        {
+            var zout = job.Stream.Zstd.StandardOutput.BaseStream;
+            job.Stream.Upload = Task.Run(() =>
+            {
+                // OpenDAL 写流内部走 multipart；成功要 Complete，失败要 Abort，否则留下未完成分片（按 GB 计费）
+                var sink = s3!.OpenWrite(ctx.Key, partMb > 0 ? partMb : s3.Config.PartSizeMb);
+                var buf = new byte[1 << 20];
+                long total = 0;
+                try
+                {
+                    int n;
+                    while ((n = zout.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        sink.Write(buf, 0, n);
+                        total += n;
+                        job.St.OutBytes = total;
+                    }
+                    sink.Flush();
+                    sink.Complete();
+                }
+                catch
+                {
+                    try { sink.Abort(); } catch { }
+                    throw;
+                }
+                finally { sink.Dispose(); }
+            });
+        }
+        else if (job.Stream.Part != null)
+        {
+            job.Stream.P2 = Copy(job.Stream.Zstd.StandardOutput.BaseStream, job.Stream.Part, job.St, false, job.Warn);
+        }
+    }
+}

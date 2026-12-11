@@ -1,0 +1,13 @@
+* text=auto
+
+# 二进制（不被行尾转换、不当文本 diff）
+*.exe binary
+*.dll binary
+*.zst binary
+*.tar binary
+*.png binary
+*.zip binary
+*.7z binary
+
+# PowerShell 脚本按原样保存（带 BOM，避免中文乱码）
+*.ps1 -text

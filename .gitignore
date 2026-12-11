@@ -1,0 +1,39 @@
+# 构建产物
+bin/
+obj/
+publish/
+publish.zip
+*.publish.zip
+*.user
+
+# 运行期数据
+logs/
+bench.toml
+*.tar.zst
+*.tar.zst.*
+*.segments.json
+*.manifest.txt
+*.upstate
+
+# 凭据与本地配置
+.env
+.env.local
+
+# 编辑器 / 工具
+.vs/
+.vscode/
+.github/modernize/
+*.swp
+Thumbs.db
+desktop.ini
+
+# 测试用的临时目录
+fa-*/
+
+# 本地工具（z3 由 CI choco 或本地自行安装）
+tools/z3/
+
+# 测试报告
+testresults/
+testresults/
+*.trx

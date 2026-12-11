@@ -1,0 +1,95 @@
+using System;
+using System.IO;
+using System.Linq;
+using FolderArchiver;
+using Xunit;
+
+namespace FolderArchiver.Tests;
+
+/// 路径/后缀规则与“舞台（分卷链）”的纯单元测试。
+public class PathRuleTests
+{
+    [Fact]
+    public void SegmentsPath_IsSameForBaseAndAnyVolume()
+    {
+        Assert.Equal("x.tar.zst.segments.json", Segments.PathFor("x.tar.zst"));
+        Assert.Equal("x.tar.zst.segments.json", Segments.PathFor("x.tar.zst.001"));
+        Assert.Equal("x.tar.zst.segments.json", Segments.PathFor("x.tar.zst.1000"));
+        Assert.Equal("dir/x.tar.zst.segments.json", Segments.PathFor("dir/x.tar.zst.0007"));
+    }
+
+    [Fact]
+    public void VolumeSuffix_IsStrippedExactlyOnce()
+    {
+        Assert.Equal("x.tar.zst", Volumes.VolRxRemove("x.tar.zst.001"));
+        Assert.Equal("x.tar.zst", Volumes.VolRxRemove("x.tar.zst.1000"));
+        Assert.Equal("x.tar.zst", Volumes.VolRxRemove("x.tar.zst"));          // 不是卷：原样返回
+        Assert.Equal("x.tar.zst.segments.json", Volumes.VolRxRemove("x.tar.zst.segments.json"));
+    }
+
+    [Fact]
+    public void LooksLikeVolume_AcceptsOnlyThreeOrMoreDigits()
+    {
+        Assert.True(Volumes.LooksLikeVolume("x.tar.zst.001"));
+        Assert.True(Volumes.LooksLikeVolume("x.tar.zst.1000"));
+        Assert.False(Volumes.LooksLikeVolume("x.tar.zst.1"));      // 我们从不写 1 位
+        Assert.False(Volumes.LooksLikeVolume("x.tar.zst"));
+        Assert.False(Volumes.LooksLikeVolume("x.tar.zst.segments.json"));
+    }
+
+    [Fact]
+    public void Resolve_AnyEntryPoint_GivesSameOrderedChain()
+    {
+        using var tmp = new TempDir();
+        for (int i = 1; i <= 12; i++)
+            File.WriteAllText(Path.Combine(tmp.Path, "a.tar.zst." + i.ToString("000")), "x");
+
+        var first = Volumes.Resolve(Path.Combine(tmp.Path, "a.tar.zst.001"));
+        var middle = Volumes.Resolve(Path.Combine(tmp.Path, "a.tar.zst.006"));
+        var last = Volumes.Resolve(Path.Combine(tmp.Path, "a.tar.zst.012"));
+
+        Assert.Equal(12, first.Count);
+        Assert.Equal(first, middle);
+        Assert.Equal(first, last);
+        Assert.Equal(Enumerable.Range(1, 12).Select(i => "a.tar.zst." + i.ToString("000")),
+                     first.Select(f => Path.GetFileName(f)));
+    }
+
+    [Fact]
+    public void Resolve_WithGap_ReturnsOnlyExistingVolumesInOrder()
+    {
+        using var tmp = new TempDir();
+        foreach (var i in new[] { 1, 2, 4, 5 })
+            File.WriteAllText(Path.Combine(tmp.Path, "g.tar.zst." + i.ToString("000")), "x");
+
+        var list = Volumes.Resolve(Path.Combine(tmp.Path, "g.tar.zst.004"));
+        Assert.Equal(new[] { "g.tar.zst.001", "g.tar.zst.002", "g.tar.zst.004", "g.tar.zst.005" },
+                     list.Select(f => Path.GetFileName(f)).ToArray());
+    }
+
+    [Fact]
+    public void Resolve_NonVolumeInput_ReturnsItAsIs()
+    {
+        using var tmp = new TempDir();
+        var single = Path.Combine(tmp.Path, "one.tar.zst");
+        File.WriteAllText(single, "x");
+        var list = Volumes.Resolve(single);
+        Assert.Single(list);
+        Assert.Equal(single, list[0]);
+    }
+
+    [Fact]
+    public void TarEofTail_AppendsExactly1024ZeroBytes_OnClose()
+    {
+        var inner = new MemoryStream();
+        var tail = new Engine.TailEofStream(inner);
+        var data = new byte[] { 1, 2, 3, 4, 5 };
+        tail.Write(data, 0, data.Length);
+        tail.Dispose();
+
+        var bytes = inner.ToArray();
+        Assert.Equal(data.Length + 1024, bytes.Length);
+        Assert.Equal(data, bytes.Take(data.Length).ToArray());
+        Assert.True(bytes.Skip(data.Length).All(b => b == 0));
+    }
+}

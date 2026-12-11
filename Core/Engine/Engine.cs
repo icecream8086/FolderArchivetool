@@ -1,0 +1,464 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace FolderArchiver;
+
+public sealed class JobState
+{
+    public long SrcBytes;
+    public long OutBytes;
+    public long Entries;
+    public long TotalBytes;
+    public double Speed;
+    public long LastBytes;
+    public long LastTick = System.Diagnostics.Stopwatch.GetTimestamp();
+    public long StartTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+    public double Elapsed => System.Diagnostics.Stopwatch.GetElapsedTime(StartTimestamp).TotalSeconds;
+}
+
+public sealed class JobResult
+{
+    public bool Ok;
+    public string Final = "";
+    public long Bytes;
+    public long Entries;
+    public double Seconds;
+    public string Error;
+    public int Parts;
+    public List<string> Warnings = new();
+    public string Manifest = "";
+    public List<string> Volumes = new();
+}
+
+public sealed class Job : IDisposable
+{
+    // ---- 一次作业的“公共脸面” ----
+    public string Kind = "";
+    public string Final = "";
+    public string DisplaySource = "";
+    public JobState St = new();
+    public volatile bool IsDone;
+    public volatile bool Cancelled;
+    public JobResult? Result;
+
+    // ---- 单流三段（tar → zstd → 落盘/上传）----
+    internal sealed class StreamChain
+    {
+        public Process? Tar, Zstd;
+        public Stream? Part;
+        public VolumeWriter? PartVol;
+        public Thread? P1, P2, L1, L2;
+        public Task? Upload;
+        public Stream? S3Stream;
+    }
+
+    // ---- 分段解包（每段一对 zstd/tar）----
+    internal sealed class SegmentSet
+    {
+        public readonly List<Process> Zstds = new();
+        public readonly List<Process> Tars = new();
+        public readonly List<Thread> Threads = new();
+        public SegmentsInfo? Info;
+    }
+
+    // ---- 车道流水（tar 车道 → 压缩车道 → 写线程）----
+    internal sealed class PipeState
+    {
+        public Task? Task;
+        public string Error = "";
+        public string Dir = "";
+        public readonly List<Process> Procs = new();               // 流水里起过的所有进程（取消时统一杀）
+        public long DoneBytes, DoneFiles;                          // 已完成 unit 的源字节 / 文件数
+        public readonly ConcurrentDictionary<int, string> Units = new();  // 正在打的 unit：idx → 临时 tar
+    }
+
+    internal readonly StreamChain Stream = new();
+    internal readonly SegmentSet Seg = new();
+    internal readonly PipeState Pipe = new();
+
+    // ---- 作业参数与产物 ----
+    internal int VolumeMb;
+    internal Thread? Monitor;
+    internal List<string> Warn = new();
+    internal Func<JobResult> Complete = () => new JobResult();
+    internal int UploadParts;
+    internal string MpDir;
+    internal bool WantManifest;
+    internal ManifestFormat MfFormat = ManifestFormat.Txt;
+    internal string SrcFull = "";
+    internal string[] Excludes;
+    internal int Level, Threads;
+    internal int ShardUsed = 1;
+    internal string S3Key;
+    internal string ResumedFile;
+    internal List<string> ResumeVolumes;
+    internal string VolBaseName;
+    internal string PlanNote = "";
+    internal string PackMode = "single";
+    internal long ScannedFiles;
+    internal double PackSeconds;      // 只算 tar/压缩阶段（不含扫描、写档案），给自学习用
+    internal long PackStartTs;
+    readonly CancellationTokenSource cts = new();
+    readonly TaskCompletionSource<JobResult> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public CancellationToken Token => cts.Token;
+
+    /// 异步边界：调用方 await 它，不再轮询 IsDone
+    public Task<JobResult> Completion => tcs.Task;
+    internal void Finish(JobResult r) { Result = r; IsDone = true; tcs.TrySetResult(r); }
+
+    public void RequestCancel()
+    {
+        Cancelled = true;
+        try { cts.Cancel(); } catch { }
+        try { if (Stream.Tar != null && !Stream.Tar.HasExited) Stream.Tar.Kill(true); } catch { }
+        try { if (Stream.Zstd != null && !Stream.Zstd.HasExited) Stream.Zstd.Kill(true); } catch { }
+        lock (Pipe.Procs) foreach (var p in Pipe.Procs) { try { if (!p.HasExited) p.Kill(true); } catch { } }
+    }
+
+    public void Dispose()
+    {
+        try { Stream.Part?.Dispose(); } catch { }
+        try { Stream.S3Stream?.Dispose(); } catch { }
+    }
+}
+
+public static partial class Engine
+{
+    // 随包二进制放 bin\ 子目录；找不到再退回 exe 同目录 / 系统目录
+    static string FindTool(string name, string systemFallback = null)
+    {
+        var dir = AppContext.BaseDirectory;
+        foreach (var p in new[] { Path.Combine(dir, "bin", name), Path.Combine(dir, name) })
+            if (File.Exists(p)) return p;
+        if (systemFallback != null)
+        {
+            var sys = Path.Combine(Environment.SystemDirectory, systemFallback);
+            if (File.Exists(sys)) return sys;
+        }
+        return name;
+    }
+
+    public static string TarExe() => FindTool("tar.exe", "tar.exe");
+
+    /// bsdtar 的 -T 清单是按**当前 ANSI 代码页**解析的（实测：UTF-8/BOM/UTF-16 都会被它当成乱码，
+    /// 只有 ANSI(如 CP936) 能正确读到中文名）。所以这里按内容挑编码：纯 ASCII 用 UTF-8，
+    /// 含非 ASCII 就用系统 ANSI —— 前提是这个树里所有名字都得能在 ANSI 里表示。
+    // .NET 里 Encoding.GetEncoding(0) 其实是 UTF-8，不是系统 ANSI！必须显式取代码页并注册 provider
+
+    // bsdtar 用的是**系统 ANSI 代码页(GetACP)**，不是 .NET 的 CurrentCulture（UI 语言可能是 en-US，
+    // 但 ACP 仍是 936；用 CurrentCulture 会把中文名误判成“表示不了”）
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern uint GetACP();
+
+    public static int AnsiCodePage
+    {
+        get
+        {
+            try
+            {
+                uint cp = GetACP();
+                if (cp > 0) return (int)cp;
+            }
+            catch { }
+            try { return System.Globalization.CultureInfo.InstalledUICulture.TextInfo.ANSICodePage; }
+            catch { return 936; }
+        }
+    }
+
+    static System.Text.Encoding Ansi(bool strict)
+    {
+        if (!strict) return System.Text.Encoding.GetEncoding(AnsiCodePage);
+        try { System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance); } catch { }
+        return System.Text.Encoding.GetEncoding(AnsiCodePage,
+            System.Text.EncoderFallback.ExceptionFallback, System.Text.DecoderFallback.ReplacementFallback);
+    }
+
+    static readonly System.Text.Encoding AnsiStrict = Ansi(true);
+
+    public static bool AnsiSafe(string rel)
+    {
+        try { AnsiStrict.GetBytes(rel); return true; } catch { return false; }
+    }
+
+    /// 写 tar 的 -T 清单（自动挑编码）
+    public static void WriteFileList(string path, IEnumerable<string> lines)
+    {
+        var arr = lines as IList<string> ?? lines.ToList();
+        bool ascii = arr.All(l => l.All(c => c < 128));
+        var enc = ascii ? new System.Text.UTF8Encoding(false) : Ansi(false);
+        File.WriteAllLines(path, arr, enc);
+    }
+
+    /// 归档里是否带顶层目录：看第一条 entry 是否是 "<dir>/"
+    public static bool HasTopLevel(string archivePath)
+    {
+        try
+        {
+            var p = Start(TarExe(), new[] { "-tf", archivePath }, null, true, false);
+            var line = p.StandardOutput.ReadLine();
+            try { if (!p.HasExited) p.Kill(true); } catch { }
+            return line != null && line.Replace('\\', '/').EndsWith("/");
+        }
+        catch { return false; }
+    }
+    public static string ZstdExe() => FindTool("zstd.exe");
+
+    public static bool HasNonBmp(string s)
+    {
+        for (int i = 0; i < s.Length; i++) if (char.IsSurrogate(s[i])) return true;
+        return false;
+    }
+
+    /// 一次遍历同时拿到：总字节数、文件数、含 emoji/非 BMP 的条目
+    /// （原来是 FindNonBmp + StartScan 各扫一遍，小文件多时白跑一遍 IO）
+    public sealed class SourceScan
+    {
+        public long Bytes;
+        public long Files;
+        public List<string> NonBmp = new();
+        public List<string>? Rels;      // 一次遍历就把清单收下来，别为分片再走一遍目录树
+        public long BigBytes;           // ≥8 MiB 的文件占了多少字节（决定值不值得并行分片）
+    public long Dirs;               // 目录数（tar 会把目录算成一个条目，流水的清单只有文件）
+    }
+
+    public static SourceScan ScanSource(string root, string[] skip, int maxEmoji = 20, List<string>[]? shardLists = null,
+                                        bool collect = false)
+    {
+        var scan = new SourceScan();
+        if (collect) scan.Rels = new List<string>();
+        int round = 0;
+        try
+        {
+            // 用 DirectoryInfo 枚举：长度/属性来自 FindNextFile 的缓存，不再额外 stat
+            var opt = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
+            foreach (var info in new DirectoryInfo(root).EnumerateFileSystemInfos("*", opt))
+            {
+                var rel = Path.GetRelativePath(root, info.FullName);
+                if (skip != null && skip.Length > 0 && skip.Any(s => rel.StartsWith(s, StringComparison.OrdinalIgnoreCase))) continue;
+
+                // bsdtar 把路径转 wchar_t 失败时会**崩溃**（实测 0xC0000005），
+                // 所以先把「当前代码页表示不了」的名字挑出来：emoji 在任何代码页都不行，中文在 1252 下也不行
+                if (scan.NonBmp.Count < maxEmoji && HasNonBmp(rel)) scan.NonBmp.Add(rel);
+
+                if (info is FileInfo fi)
+                {
+                    scan.Files++;
+                    scan.Bytes += fi.Length;
+                    if (fi.Length >= (8L << 20)) scan.BigBytes += fi.Length;
+                    scan.Rels?.Add(rel);
+                    if (shardLists != null && shardLists.Length > 0)
+                    {
+                        // 轮转分配：小文件均匀摊到各片
+                        shardLists[round++ % shardLists.Length].Add(rel);
+                    }
+                }
+                else if (info is DirectoryInfo)
+                {
+                    scan.Dirs++;
+                    // 目录也进清单：tar -T 接受目录，这样空目录不会在流水模式里丢掉
+                    scan.Rels?.Add(rel);
+                    if (shardLists != null && shardLists.Length > 0) shardLists[round++ % shardLists.Length].Add(rel);
+                }
+            }
+        }
+        catch { }
+        return scan;
+    }
+
+    static Process Start(string exe, IEnumerable<string> args, string workDir, bool stdout, bool stderr, bool stdin = false)
+    {
+        var psi = new ProcessStartInfo(exe)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = stdout,
+            RedirectStandardError = stderr,
+            RedirectStandardInput = stdin,
+        };
+        if (!string.IsNullOrEmpty(workDir)) psi.WorkingDirectory = workDir;
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        return Process.Start(psi)!;
+    }
+
+    static readonly System.Buffers.ArrayPool<byte> Pool = System.Buffers.ArrayPool<byte>.Shared;
+
+    /// 解包用：打包时把每个 zstd 帧里的 tar EOF 都砍掉了（整卷末尾只留一份），
+    /// 所以分段解包时要在关流前替这一帧补回 1024 B 零，否则 tar 会报 unexpected EOF（甚至非零退出）
+    /// tar 收尾：每次关闭前补 1024 字节 EOF（单测可直接验证）
+    public sealed class TailEofStream : Stream
+    {
+        readonly Stream _inner;
+        bool _closed;
+        public TailEofStream(Stream inner) => _inner = inner;
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => _inner.Flush();
+        public override int Read(byte[] b, int o, int c) => throw new NotSupportedException();
+        public override long Seek(long o, SeekOrigin s) => throw new NotSupportedException();
+        public override void SetLength(long v) => throw new NotSupportedException();
+        public override void Write(byte[] b, int o, int c) => _inner.Write(b, o, c);
+        public override void Close()
+        {
+            if (_closed) return;
+            _closed = true;
+            try { _inner.Write(new byte[1024], 0, 1024); _inner.Flush(); } catch { }
+            try { _inner.Close(); } catch { }
+        }
+        protected override void Dispose(bool disposing) { if (disposing) { try { Close(); } catch { } } base.Dispose(disposing); }
+    }
+
+    static Thread Copy(Stream from, Stream to, JobState st, bool count, List<string> warn)
+    {
+        var t = new Thread(() =>
+        {
+            var buf = Pool.Rent(1 << 20);
+            try
+            {
+                int n;
+                while ((n = from.Read(buf, 0, buf.Length)) > 0)
+                {
+                    to.Write(buf, 0, n);
+                    if (count) Interlocked.Add(ref st.SrcBytes, n);
+                }
+            }
+            catch (Exception ex) { lock (warn) warn.Add("pipe: " + ex.Message); }
+            finally
+            {
+                Pool.Return(buf);
+                try { to.Flush(); to.Close(); } catch { }
+            }
+        }) { IsBackground = true };
+        t.Start();
+        return t;
+    }
+
+    static Thread Lines(StreamReader sr, JobState st, List<string> warn)
+    {
+        var t = new Thread(() =>
+        {
+            try
+            {
+                string? line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    Interlocked.Increment(ref st.Entries);
+                    if (line.StartsWith("tar:") || line.StartsWith("tar.exe:") || line.StartsWith("zstd:"))
+                        lock (warn) warn.Add(line);
+                }
+            }
+            catch { }
+        }) { IsBackground = true };
+        t.Start();
+        return t;
+    }
+
+    static string[] SplitExcludes(string s) =>
+        string.IsNullOrWhiteSpace(s) ? Array.Empty<string>() :
+        s.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).Where(x => x.Length > 0).ToArray();
+
+
+    static void AttachMonitor(Job job, bool toS3, bool staged, string pendingPart, string pendingFinal, IProgress<JobState>? progress = null)
+    {
+        job.Monitor = new Thread(() =>
+        {
+            var lastReport = System.Diagnostics.Stopwatch.GetTimestamp();
+            try
+            {
+                // 看门狗：上传失败或进程卡住时主动杀，避免管道互相等待
+                var deadline = DateTime.UtcNow.AddHours(12);
+                while (DateTime.UtcNow < deadline)
+                {
+                    if (job.Stream.Upload != null && job.Stream.Upload.IsFaulted) { job.RequestCancel(); }
+
+                    if (progress != null && System.Diagnostics.Stopwatch.GetElapsedTime(lastReport).TotalMilliseconds >= 250)
+                    {
+                        Tick(job);
+                        try { progress.Report(job.St); } catch { }
+                        lastReport = System.Diagnostics.Stopwatch.GetTimestamp();
+                    }
+
+                    bool tExit = job.Stream.Tar == null || job.Stream.Tar.HasExited;
+                    bool zExit = job.Stream.Zstd == null || job.Stream.Zstd.HasExited;
+                    bool segExit = job.Seg.Tars.Count == 0 || job.Seg.Tars.All(x => x.HasExited);
+                    bool pipeExit = job.Pipe.Task == null || job.Pipe.Task.IsCompleted;
+                    if (tExit && zExit && segExit && pipeExit) break;
+                    Thread.Sleep(150);
+                }
+                job.Stream.P1?.Join(10000);
+                job.Stream.P2?.Join(10000);
+                job.Stream.L1?.Join(3000);
+                job.Stream.L2?.Join(3000);
+                foreach (var t in job.Seg.Threads) t.Join(10000);
+                foreach (var p in job.Seg.Zstds) { try { if (!p.HasExited) p.WaitForExit(5000); } catch { } }
+                foreach (var p in job.Seg.Tars) { try { if (!p.HasExited) p.WaitForExit(5000); } catch { } }
+                try { job.Stream.Upload?.Wait(30000); } catch { }
+                try { job.Stream.Tar?.WaitForExit(5000); } catch { }
+                try { job.Stream.Zstd?.WaitForExit(5000); } catch { }
+                try { job.Pipe.Task?.Wait(10 * 60 * 1000); } catch { }
+
+                var res = job.Complete();
+                if (job.Cancelled) { res.Ok = false; res.Error = I18n.T("e.cancelled"); }
+                job.Result = res;
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error(I18n.T("e.internalJob"), ex);
+                job.Result = new JobResult { Ok = false, Final = job.Final, Error = I18n.T("e.internal", ex.Message) };
+            }
+            finally
+            {
+                try
+                {
+                    var r = job.Result;
+                    if (r == null) AppLog.Warn(I18n.T("e.noResult"));
+                    else if (r.Ok) AppLog.Info(I18n.T("e.done", r.Final, r.Bytes, r.Entries, r.Seconds));
+                    else AppLog.Error(I18n.T("e.failed", r.Error));
+                    foreach (var w in r?.Warnings ?? new List<string>()) AppLog.Warn(w);
+                    // 自学习：把这次实测的端到端每文件耗时按分片数归档回 bench.toml
+                    if (r is { Ok: true })
+        {
+            // 自学习用「打包阶段」耗时：单流与流水的可比性靠这个，不然扫描时间会把单流算得更慢
+            double sec = job.PackSeconds > 0 ? job.PackSeconds : r.Seconds;
+            Bench.Learn((int)job.ScannedFiles, r.Bytes, sec, job.ShardUsed, job.Level, job.SrcFull);
+        }
+                }
+                catch { }
+                job.Finish(job.Result ?? new JobResult { Ok = false, Error = I18n.T("e.unknown") });
+            }
+        }) { IsBackground = true };
+        job.Monitor.Start();
+    }
+
+
+    public static void Tick(Job job)
+    {
+        var st = job.St;
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        var dt = System.Diagnostics.Stopwatch.GetElapsedTime(st.LastTick, now).TotalSeconds;
+        if (dt >= 0.3)
+        {
+            var cur = job.Kind == "archive" ? st.OutBytes : st.SrcBytes;
+            var inst = (cur - st.LastBytes) / dt;
+            if (inst < 0) inst = 0;
+            st.Speed = st.Speed <= 0 ? inst : st.Speed * 0.6 + inst * 0.4;
+            st.LastBytes = cur;
+            st.LastTick = now;
+            if (job.Kind == "archive" && job.Stream.Part != null)
+            {
+                try { st.OutBytes = job.Stream.Part.Length; } catch { }
+            }
+        }
+    }
+}

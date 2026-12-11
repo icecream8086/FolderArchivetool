@@ -1,0 +1,13 @@
+<Project>
+
+  <!--
+    PDB 策略：**只在发布时剥掉**（scripts/publish.ps1 传 -p:DebugType=None -p:DebugSymbols=false），
+    日常 dotnet build（Debug / Release 都一样）保留 PDB，方便在开发分支上调试。
+    这里只放与“可复现”相关的开关。
+  -->
+  <PropertyGroup>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+</Project>

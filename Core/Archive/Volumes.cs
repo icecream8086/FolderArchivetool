@@ -1,0 +1,143 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
+
+namespace FolderArchiver;
+
+/// 边写边切卷：name.tar.zst.001 / .002 / …
+/// 卷切在 zstd 输出流的任意字节位置都没问题——恢复时按序拼接就是一个完整 zstd 流，
+/// 所以不需要 split/7z 那种“卷内独立压缩”，tar+zstd 的语义完全不变。
+public sealed class VolumeWriter : Stream
+{
+    readonly string basePath;
+    readonly long volSize;
+    readonly List<string> files = new();
+    FileStream? fs;
+    long inCurrent;
+    int index;
+
+    public VolumeWriter(string basePath, long volumeSize)
+    {
+        this.basePath = basePath;
+        volSize = Math.Max(1, volumeSize);
+    }
+
+    public IReadOnlyList<string> Files => files;
+
+    void Roll()
+    {
+        fs?.Dispose();
+        index++;
+        var p = $"{basePath}.{index:000}";
+        fs = new FileStream(p, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
+        files.Add(p);
+        inCurrent = 0;
+    }
+
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+        while (count > 0)
+        {
+            if (fs == null || inCurrent >= volSize) Roll();
+            if (fs == null) throw new InvalidOperationException(I18n.T("e.badPath"));
+            int take = (int)Math.Min(count, volSize - inCurrent);
+            fs.Write(buffer, offset, take);
+            offset += take;
+            count -= take;
+            inCurrent += take;
+        }
+    }
+
+    public override void Flush() { fs?.Flush(); }
+
+    public override void Close()
+    {
+        fs?.Flush();
+        fs?.Dispose();
+        fs = null;
+        base.Close();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { fs?.Dispose(); fs = null; }
+        base.Dispose(disposing);
+    }
+
+    public override bool CanRead => false;
+    public override bool CanSeek => false;
+    public override bool CanWrite => true;
+    public override long Length => files.Sum(f => new FileInfo(f).Length);
+    public override long Position { get => Length; set => throw new NotSupportedException(); }
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+}
+
+/// 按序拼接多个数据源：本地卷、S3 卷都用它（一次只开一个流）
+public sealed class ConcatStream : Stream
+{
+    readonly IReadOnlyList<Func<Stream>> openers;
+    int idx;
+    Stream? cur;
+    long read;
+
+    public ConcatStream(IReadOnlyList<Func<Stream>> openers) => this.openers = openers;
+    public ConcatStream(IEnumerable<string> files) => openers = files.Select(f => (Func<Stream>)(() => File.OpenRead(f))).ToList();
+
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        while (true)
+        {
+            if (cur == null)
+            {
+                if (idx >= openers.Count) return 0;
+                cur = openers[idx]();
+            }
+            int n = cur.Read(buffer, offset, count);
+            if (n > 0) { read += n; return n; }
+            cur.Dispose();
+            cur = null;
+            idx++;
+        }
+    }
+
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => read; set => throw new NotSupportedException(); }
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { try { cur?.Dispose(); } catch { } cur = null; }
+        base.Dispose(disposing);
+    }
+}
+
+public static class Volumes
+{
+    static readonly Regex VolRx = new(@"\.(\d{3})$", RegexOptions.Compiled);
+
+    public static bool LooksLikeVolume(string path) => VolRx.IsMatch(path);
+
+    public static string VolRxRemove(string name) => VolRx.Replace(name, "");
+
+    /// 传入任意一个卷（或 .001），返回按序排列的整组卷
+    public static List<string> Resolve(string anyPath)
+    {
+        var dir = Path.GetDirectoryName(Path.GetFullPath(anyPath))!;
+        var baseName = VolRx.Replace(Path.GetFileName(anyPath), "");
+        var list = Directory.EnumerateFiles(dir, baseName + ".*")
+            .Where(f => VolRx.IsMatch(f))
+            .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        return list.Count > 0 ? list : new List<string> { anyPath };
+    }
+}
