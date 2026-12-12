@@ -35,7 +35,7 @@ public sealed class CliInvocation
     };
 
     public static readonly string[] Modes =
-        { "archive", "backup", "extract", "restore", "s3test", "s3mp", "s3get", "verify", "showconfig", "benchmark" };
+        { "archive", "backup", "extract", "restore", "s3test", "s3mp", "s3get", "verify", "showconfig", "benchmark", "fixmeta", "head" };
 
     /// 每个子命令允许的选项（帮助文本据此生成）
     static readonly Dictionary<string, string[]> Allowed = new(StringComparer.OrdinalIgnoreCase)
@@ -50,6 +50,8 @@ public sealed class CliInvocation
         ["s3get"] = new[] { "key", "out", "profile", "log" },
         ["showconfig"] = new[] { "profile", "log" },
         ["benchmark"] = new[] { "src", "level", "debug", "log", "full" },
+        ["fixmeta"] = new[] { "key", "profile", "log" },
+        ["head"] = new[] { "key", "profile", "log" },
     };
 
     public static RootCommand BuildRoot()
@@ -121,6 +123,8 @@ public sealed class CliInvocation
         "s3get" => "从对象存储取回单个对象",
         "showconfig" => "打印当前配置",
         "benchmark" => "测机器（探针 + 自学习基准）",
+        "fixmeta" => "修补已有对象的 Content-Type / Content-Disposition（服务端 copy，不重传）",
+        "head" => "打印对象元数据（Content-Type / Content-Disposition / 长度）",
         _ => mode,
     };
 

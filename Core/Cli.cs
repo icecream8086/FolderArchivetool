@@ -217,6 +217,30 @@ public static class Cli
                     Console.WriteLine("log  : " + b.Log.Path + " (" + b.Log.Level + ")");
                     return 0;
                 }
+                  case "head":
+                  {
+                      var cfgH = Settings.Load(Get("profile"));
+                      var keyH = Get("key");
+                      if (string.IsNullOrWhiteSpace(keyH)) { Console.WriteLine(I18n.T("cli.needKey")); return 2; }
+                      var (ct, cd, len) = new Storage(cfgH).Head(keyH);
+                      Console.WriteLine(I18n.T("cli.headLine", keyH, ct, cd, Fmt.Human(len)));
+                      return 0;
+                  }
+                  case "fixmeta":
+                  {
+                      var cfgF = Settings.Load(Get("profile"));
+                      var keyF = Get("key");
+                      if (string.IsNullOrWhiteSpace(keyF)) { Console.WriteLine(I18n.T("cli.needKey")); return 2; }
+                      var s3f = new Storage(cfgF);
+                      var vols = s3f.VolumeKeys(keyF);
+                      var targets = vols.Count > 0 ? vols : new List<string> { keyF };
+                      foreach (var t in targets)
+                      {
+                          s3f.SetMeta(t);
+                          Console.WriteLine(I18n.T("cli.metaFixed", t, UploadMeta.ContentType(t)));
+                      }
+                      return 0;
+                  }
                 case "s3get":
                 {
                     var cfg = Settings.Load(Get("profile"));

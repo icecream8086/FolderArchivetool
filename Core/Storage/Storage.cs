@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using Amazon.S3;
+using Amazon.S3.Model;
 using OpenDAL;
 using OpenDAL.Options;
 
@@ -23,10 +25,53 @@ public sealed class Storage : IDisposable
     // partMb > 0 时交给 OpenDAL 的 multipart 分片大小（Chunk），否则用后端默认
     public OpenDAL.OperatorOutputStream OpenWrite(string key, int partMb = 0, int bufferSize = 8 << 20)
     {
+        // 元数据必须在这里给：不设 Content-Type 的对象会被浏览器当文本打开
         var wo = partMb > 0
-            ? new WriteOptions { Chunk = S3PartSize.Bytes(partMb) }
-            : new WriteOptions();
+            ? new WriteOptions
+            {
+                ContentType = UploadMeta.ContentType(key),
+                ContentDisposition = UploadMeta.ContentDisposition(key),
+                Chunk = S3PartSize.Bytes(partMb),
+            }
+            : new WriteOptions
+            {
+                ContentType = UploadMeta.ContentType(key),
+                ContentDisposition = UploadMeta.ContentDisposition(key),
+            };
         return op.OpenWriteStream(Config.ObjectKey(key), wo, bufferSize);
+    }
+
+    /// 读对象元数据（诊断用：确认 Content-Type / Content-Disposition 是否真的写进去了）
+    public (string ContentType, string ContentDisposition, long Length) Head(string key)
+    {
+        var cfg = Config;
+        using var client = new AmazonS3Client(new Amazon.Runtime.BasicAWSCredentials(cfg.AccessKey, cfg.SecretKey), cfg.AwsClientConfig());
+        var m = client.GetObjectMetadataAsync(new GetObjectMetadataRequest
+        {
+            BucketName = cfg.Bucket,
+            Key = cfg.ObjectKey(key),
+        }).GetAwaiter().GetResult();
+        return (m.Headers.ContentType ?? "", m.Headers.ContentDisposition ?? "", m.ContentLength);
+    }
+
+    /// 修补已有对象的元数据（服务端 CopyObject + REPLACE，不重传数据）。
+    /// 用途：本修复之前上传的对象没有 Content-Type，公开链接会被浏览器当文本打开。
+    public void SetMeta(string key)
+    {
+        var cfg = Config;
+        var k = cfg.ObjectKey(key);
+        using var client = new AmazonS3Client(new Amazon.Runtime.BasicAWSCredentials(cfg.AccessKey, cfg.SecretKey), cfg.AwsClientConfig());
+        var req = new CopyObjectRequest
+        {
+            SourceBucket = cfg.Bucket,
+            SourceKey = k,
+            DestinationBucket = cfg.Bucket,
+            DestinationKey = k,
+            MetadataDirective = S3MetadataDirective.REPLACE,
+            ContentType = UploadMeta.ContentType(key),
+        };
+        req.Headers.ContentDisposition = UploadMeta.ContentDisposition(key);
+        client.CopyObjectAsync(req).GetAwaiter().GetResult();
     }
 
     public (Stream stream, long length) OpenRead(string key)

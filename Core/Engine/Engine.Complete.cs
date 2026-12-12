@@ -46,8 +46,10 @@ public static partial class Engine
 
             if (ctx.ToS3)
             {
-                if (job.Stream.Upload?.IsFaulted == true)
-                    return Fail(job, I18n.T("e.uploadFailed", job.Stream.Upload.Exception?.GetBaseException().Message ?? ""));
+                // 必须等上传真正结束：以前只检查 IsFaulted，CLI 会立刻报“完成”（0 B / 条目 0），
+                // 进程随后退出把上传取消掉（对象要么不存在、要么 0 字节）。
+                try { job.Stream.Upload?.GetAwaiter().GetResult(); }
+                catch (Exception eu) { return Fail(job, I18n.T("e.uploadFailed", eu.GetBaseException().Message)); }
                 res.Bytes = job.St.OutBytes;
                 res.Parts = job.UploadParts;
                 res.Ok = true;

@@ -101,7 +101,8 @@ public sealed class MultipartUploader : IDisposable
             {
                 BucketName = cfg.Bucket,
                 Key = objectKey,
-                ContentType = "application/octet-stream",
+                ContentType = UploadMeta.ContentType(objectKey),
+                Headers = { ContentDisposition = UploadMeta.ContentDisposition(objectKey) },
             }, ct).GetAwaiter().GetResult();
             state.UploadId = init.UploadId;
             Save(sp, state);

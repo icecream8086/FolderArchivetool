@@ -106,6 +106,9 @@ public static class I18n
             ["cli.hint"] = "  提示: {0}",
             ["cli.verify"] = "校验: {0}",
             ["cli.storage"] = "存储: {0}",
+            ["cli.needKey"] = "缺少 --key",
+            ["cli.headLine"] = "对象 {0}\n  Content-Type: {1}\n  Content-Disposition: {2}\n  长度: {3}",
+            ["cli.metaFixed"] = "元数据已修：{0} → {1}",
             ["cli.needFile"] = "缺少 --file",
             ["cli.badOption"] = "参数错误: {0}",
             ["cli.badNumber"] = "参数 {0} 的值 “{1}” 不是整数（要么给合法数字，要么别给）",
@@ -113,7 +116,7 @@ public static class I18n
             ["cli.uploaded"] = "  已传 {0:N1} MiB / {1} 片",
             ["cli.s3done"] = "完成: s3://{0}/{1}  {2:N1} MiB  {3} 片  用时 {4:N1}s",
             ["cli.s3testFail"] = "s3test 失败: {0}",
-            ["cli.usage"] = "用法: FolderArchiver --cli <archive|backup|extract|restore|s3test|s3mp|s3get|verify|showconfig|benchmark> [选项]\n" +
+            ["cli.usage"] = "用法: FolderArchiver --cli <archive|backup|extract|restore|s3test|s3mp|s3get|verify|showconfig|benchmark|fixmeta|head> [选项]\n" +
                              "  选项遵循 POSIX 实用工具语法：--name value / --name=value / -n value / -nvalue；布尔开关可聚合（-hV）；\n" +
                              "  '--' 之后一律当操作数；未知选项或缺参数会报错（退出码 2）。\n" +
                              "  常用: -s/--src -d/--dest -a/--arc -o/--out -k/--key -f/--file -l/--level -t/--threads -e/--exclude -p/--part-mb -u/--up-threads -m/--mode -h/--help -V/--version",
@@ -323,6 +326,9 @@ public static class I18n
             ["cli.hint"] = "  hint: {0}",
             ["cli.verify"] = "Verify: {0}",
             ["cli.storage"] = "Storage: {0}",
+            ["cli.needKey"] = "--key is required",
+            ["cli.headLine"] = "object {0}\n  Content-Type: {1}\n  Content-Disposition: {2}\n  Length: {3}",
+            ["cli.metaFixed"] = "metadata fixed: {0} -> {1}",
             ["cli.needFile"] = "--file is required",
             ["cli.badOption"] = "bad argument: {0}",
             ["cli.badNumber"] = "argument {0} has a non-integer value \"{1}\" (give a number or omit it)",

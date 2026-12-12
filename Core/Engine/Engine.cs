@@ -385,7 +385,6 @@ public static partial class Engine
                 var deadline = DateTime.UtcNow.AddHours(12);
                 while (DateTime.UtcNow < deadline)
                 {
-                    if (job.Stream.Upload != null && job.Stream.Upload.IsFaulted) { job.RequestCancel(); }
 
                     if (progress != null && System.Diagnostics.Stopwatch.GetElapsedTime(lastReport).TotalMilliseconds >= 250)
                     {
