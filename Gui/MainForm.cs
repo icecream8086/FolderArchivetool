@@ -21,7 +21,7 @@ public sealed partial class MainForm : Form
     PickerBox cmbLevel = null!, cmbProfileUp = null!, cmbProfileDown = null!, cmbUpMode = null!, cmbMfFmt = null!, cmbMfFmtUp = null!, cmbPack = null!, cmbPackUp = null!, cmbExtract = null!;
     NumberBox numThreads = null!, numPart = null!, numUpThreads = null!, numVol = null!, numVolUp = null!;
     CheckBox chkVerify = null!, chkSubdir = null!, chkVerifyX = null!, chkSubdir2 = null!, chkOpen = null!, chkManifest = null!, chkManifestUp = null!, chkTopDir = null!;
-    Label lblSource = null!, lblDest = null!, lblLevel = null!, lblThreads = null!, lblHint = null!, lblExclude = null!, lblArchive = null!, lblOut = null!, lblStorageUp = null!, lblPrefix = null!, lblStorageDown = null!, lblKeyDown = null!, lblRestoreTo = null!, lblUpEndpoint = null!, lblDownEndpoint = null!, lblStatus = null!, lblHintBackup = null!, lblHintRestore = null!, lblUpSource = null!, lblMode = null!, lblPart = null!, lblUpThreads = null!, lblName = null!, lblVol = null!, lblHintVol = null!, lblHintExtract = null!, lblVolUp = null!, lblExcludeUp = null!, lblPack = null!, lblPackUp = null!, lblExtract = null!;
+    Label lblSource = null!, lblDest = null!, lblLevel = null!, lblThreads = null!, lblHint = null!, lblExclude = null!, lblArchive = null!, lblOut = null!, lblStorageUp = null!, lblPrefix = null!, lblStorageDown = null!, lblKeyDown = null!, lblRestoreTo = null!, lblUpEndpoint = null!, lblDownEndpoint = null!, lblStatus = null!, lblHintBackup = null!, lblHintRestore = null!, lblUpSource = null!, lblMode = null!, lblPart = null!, lblUpThreads = null!, lblName = null!, lblVol = null!, lblHintVol = null!, lblHintExtract = null!, lblVolUp = null!, lblExcludeUp = null!, lblPack = null!, lblPackUp = null!, lblExtract = null!, lblNamePreview = null!;
 
     ProgressBarEx bar = null!;
     TextBox txtLog = null!;
@@ -134,6 +134,15 @@ public sealed partial class MainForm : Form
         LoadProfiles();
         ApplyTexts();
         ApplyUiRules();
+
+        // 名称预览：输入变化即时刷新，时间戳每秒走一格
+        txtSrc.TextChanged += (s, e) => RefreshNamePreview();
+        txtDest.TextChanged += (s, e) => RefreshNamePreview();
+        txtName.TextChanged += (s, e) => RefreshNamePreview();
+        var namePreviewTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+        namePreviewTimer.Tick += (s, e) => RefreshNamePreview();
+        namePreviewTimer.Start();
+        RefreshNamePreview();
         ApplyThemeNow();
 
         // 自测钩子：模拟用户在下拉里选一项（0 单线程 / 1 公平并行 / 2 自动），验证不被规则回弹。
@@ -800,6 +809,22 @@ public sealed partial class MainForm : Form
     }
 
     /// 统一的 UI 互斥规则：流式不分卷、不并行打包；分卷不写分段；S3 恢复恒串行
+    /// 输出名实时预览：源/名字一变就刷新，另外每秒走一格（时间戳会走，别让用户以为还是上次那个）
+    void RefreshNamePreview()
+    {
+        if (lblNamePreview == null || txtName == null || txtSrc == null) return;
+        var src = txtSrc.Text.Trim();
+        if (src.Length == 0) { lblNamePreview.Text = ""; return; }
+
+        var leaf = Path.GetFileName(src.TrimEnd('\\'));
+        if (!Directory.Exists(src)) { lblNamePreview.Text = ""; return; }
+
+        var dest = txtDest.Text.Trim();
+        Func<string, bool>? exists = dest.Length == 0 ? null : n => File.Exists(Path.Combine(dest, n));
+        var peek = OutputName.Peek(txtName.Text, leaf, DateTime.Now, exists);
+        lblNamePreview.Text = I18n.T("hint.willWrite", peek.FileName) + (peek.Renamed ? "  " + I18n.T("hint.nameTaken") : "");
+    }
+
     void ApplyUiRules()
     {
         if (cmbUpMode == null || numPart == null) return;

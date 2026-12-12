@@ -16,6 +16,15 @@ public static class S3PartSize
     /// 分片字节数（long，不会溢出）
     public static long Bytes(int mb) => (long)ClampMb(mb) << 20;
 
+    /// 一次算清“分片字节数 + 片数”，两条上传路径共用（OpenDAL 流式的 Chunk、AWSSDK 的 multpart）
+    public static (long PartBytes, int Parts) Plan(long length, int mb)
+    {
+        long size = BytesFor(length, mb);
+        long parts = length <= 0 ? 1 : (length + size - 1) / size;
+        if (parts > MaxParts) { size = (length + MaxParts - 1) / MaxParts; parts = (length + size - 1) / size; }
+        return (size, (int)parts);
+    }
+
     /// 给定对象长度与期望分片大小，返回既能满足 S3 上限（≤ 10000 片）又不低于 5 MiB 的分片字节数
     public static long BytesFor(long length, int mb)
     {

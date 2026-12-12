@@ -47,9 +47,9 @@ public sealed class MultipartUploader : IDisposable
         Action<long, int> progress, CancellationToken ct)
     {
         var len = new FileInfo(file).Length;
-        int partSize = Math.Max(5, partMb) * 1024 * 1024;
-        int total = (int)Math.Ceiling(len / (double)partSize);
-        if (total == 0) total = 1;
+          // 分片计划与 OpenDAL 流式路径共用 S3PartSize.Plan：long 计算、5 MiB–5 GiB、片数 ≤ 10000
+          var (partSize, total) = S3PartSize.Plan(len, partMb);
+        if (total <= 0) total = 1;
         var objectKey = ObjectKey(key);
         var sp = StatePath(file);
 
@@ -101,7 +101,8 @@ public sealed class MultipartUploader : IDisposable
             {
                 BucketName = cfg.Bucket,
                 Key = objectKey,
-                ContentType = "application/octet-stream",
+                ContentType = UploadMeta.ContentType(objectKey),
+                Headers = { ContentDisposition = UploadMeta.ContentDisposition(objectKey) },
             }, ct).GetAwaiter().GetResult();
             state.UploadId = init.UploadId;
             Save(sp, state);

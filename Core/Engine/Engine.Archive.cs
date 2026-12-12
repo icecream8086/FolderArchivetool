@@ -34,7 +34,7 @@ public static partial class Engine
 
         var job = new Job { Kind = ctx.ToMp ? "archiveS3Mp" : (ctx.ToS3 ? "archiveS3" : "archive") };
         PlanArchive(job, ctx, r.Source, r.Level, r.Threads, r.GitIgnorePath, r.Pack, r.Shards, r.VolumeMb);
-        ApplyJobOptions(job, ctx, r.OutFileName, r.Manifest, r.ManifestFormat, r.Key);
+        ApplyJobOptions(job, ctx, r.OutFileName, r.Manifest, r.ManifestFormat, r.Key, r.DestDir);
 
         if (PrepareSink(job, ctx, r.Storage, r.DestDir, r.Key, r.OutFileName))
         {
@@ -144,18 +144,17 @@ public static partial class Engine
     }
 
     /// 阶段二：把参数落到 Job 上（名字、档案格式）
-    static void ApplyJobOptions(Job job, ArchiveCtx ctx, string? outFileName, bool manifest, string? manifestFormat, string? key)
+    static void ApplyJobOptions(Job job, ArchiveCtx ctx, string? outFileName, bool manifest, string? manifestFormat, string? key, string? destDir = null)
     {
-        ctx.Stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-        ctx.FileName = ctx.Leaf + "_" + ctx.Stamp + ".tar.zst";
-        if (!string.IsNullOrWhiteSpace(outFileName))
-        {
-            var n = Path.GetFileName(outFileName.Trim());
-            if (string.IsNullOrWhiteSpace(n)) throw new InvalidOperationException(I18n.T("e.nameEmpty"));
-            if (!n.EndsWith(".tar.zst", StringComparison.OrdinalIgnoreCase) && !n.EndsWith(".zst", StringComparison.OrdinalIgnoreCase))
-                n += ".tar.zst";
-            ctx.FileName = n;
-        }
+        var now = DateTime.Now;
+        ctx.Stamp = now.ToString("yyyyMMdd_HHmmss");
+        // 输出名走 OutputName（纯规则）：手动名 / 时间戳名 / 已存在就加 _2、_3…
+        // 以前这里是 File.Create 直接截断：同名再跑一次会把上一份归档**静默覆盖**掉。
+        Func<string, bool>? exists = string.IsNullOrEmpty(destDir) ? null : name => File.Exists(Path.Combine(destDir, name));
+        ctx.FileName = OutputName.Resolve(outFileName, ctx.Leaf, now, exists);
+        if (!string.IsNullOrWhiteSpace(outFileName) && exists != null &&
+            ctx.FileName != OutputName.FromUser(outFileName))
+            AppLog.UiLine(I18n.T("e.nameTaken", OutputName.FromUser(outFileName), ctx.FileName));
         job.VolumeMb = ctx.VolumeMb;
         job.WantManifest = manifest;
         job.MfFormat = string.Equals(manifestFormat, "json", StringComparison.OrdinalIgnoreCase) ? ManifestFormat.Json
