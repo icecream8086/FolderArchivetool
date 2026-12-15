@@ -77,9 +77,21 @@ public sealed class Storage : IDisposable
     public (Stream stream, long length) OpenRead(string key)
     {
         var k = Config.ObjectKey(key);
-        long len = 0;
-        try { len = (long)op.Stat(k, new StatOptions()).ContentLength; } catch { }
+        long len;
+        try { len = (long)op.Stat(k, new StatOptions()).ContentLength; }
+        catch (Exception ex) when (IsNotFound(ex))
+        {
+            throw new InvalidOperationException(I18n.T("e.objectNotFound", Config.ResolveKey(key)), ex);
+        }
         return (op.OpenReadStream(k, new ReadOptions()), len);
+    }
+
+    static bool IsNotFound(Exception ex)
+    {
+        var m = ex.Message ?? "";
+        return m.Contains("NotFound", StringComparison.OrdinalIgnoreCase)
+            || m.Contains("NoSuchKey", StringComparison.OrdinalIgnoreCase)
+            || m.Contains("status: 404", StringComparison.OrdinalIgnoreCase);
     }
 
     public bool Exists(string key)

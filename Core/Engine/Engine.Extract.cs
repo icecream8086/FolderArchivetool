@@ -31,6 +31,8 @@ public static partial class Engine
         if (fromS3)
         {
             if (string.IsNullOrEmpty(key)) throw new InvalidOperationException(I18n.T("e.needKey"));
+            key = s3!.Config.ResolveKey(key);
+            if (string.IsNullOrEmpty(key)) throw new InvalidOperationException(I18n.T("e.needKey"));
             baseName = Path.GetFileName(key.TrimEnd('/'));
         }
         else
@@ -43,7 +45,6 @@ public static partial class Engine
         else if (baseName.EndsWith(".zst", StringComparison.OrdinalIgnoreCase)) baseName = baseName[..^4];
 
         string target = subdir ? Path.Combine(outFull, baseName) : outFull;
-        Directory.CreateDirectory(target);
         job.Final = target;
         job.DisplaySource = fromS3 ? "s3://" + s3!.Config.Bucket + "/" + (key ?? "")
                                     : Path.GetFullPath(archivePath ?? "");
@@ -87,6 +88,7 @@ public static partial class Engine
             source = File.OpenRead(archivePath);
             job.St.TotalBytes = new FileInfo(archivePath).Length;
         }
+        Directory.CreateDirectory(target);
 
         var tarArgs = new List<string> { "-xvf", "-", "-C", target };
         if (stripTop) tarArgs.Add("--strip-components=1");
@@ -172,7 +174,9 @@ public static partial class Engine
             int rcZ = job.Stream.Zstd.HasExited ? job.Stream.Zstd.ExitCode : -1;
             if (rcT != 0 || rcZ != 0)
             {
-                res.Error = I18n.T("e.extractFailed", rcZ, rcT) + (job.Warn.Count > 0 ? "；" + job.Warn[^1] : "");
+                var cause = job.Warn.FirstOrDefault(w => w.StartsWith("pipe:", StringComparison.Ordinal))
+                            ?? (job.Warn.Count > 0 ? job.Warn[^1] : "");
+                res.Error = I18n.T("e.extractFailed", rcZ, rcT) + (cause.Length > 0 ? "；" + cause : "");
                 if (subdir) { try { if (Directory.Exists(target)) Directory.Delete(target, true); } catch { } }
                 return res;
             }

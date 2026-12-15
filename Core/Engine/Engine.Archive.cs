@@ -175,7 +175,7 @@ public static partial class Engine
         {
             // key 一律是「逻辑 key」（不带 prefix）：前缀只由 S3Config.ObjectKey() 决定，
             // 两个 SDK 各自拼前缀曾导致 archives/archives/ 分裂
-            ctx.Key = string.IsNullOrEmpty(key) ? ctx.FileName : key.TrimStart('/');
+            ctx.Key = string.IsNullOrEmpty(key) ? ctx.FileName : s3!.Config.ResolveKey(key);
             ctx.PendingFinal = "s3://" + s3!.Config.Bucket + "/" + s3.Config.ObjectKey(ctx.Key);
             if (!ctx.ToMp && ctx.VolumeMb == 0) return false;      // 纯流式：没有本地暂存
 
