@@ -25,7 +25,15 @@ if (args.Length == 0)
 
 try
 {
-    return Cli.Run(args);
+    var runtime = new EngineRuntime
+    {
+        Tools = new ProcessToolRunner(),
+        Reporter = new AppLogReporter(),
+        Benchmark = new BenchService(),
+        CacheRoot = Settings.CacheRoot(),
+        Clock = TimeProvider.System,
+    };
+    return Cli.Run(args, runtime, cfg => new S3ObjectStore(cfg));
 }
 catch (Exception ex)
 {

@@ -30,10 +30,14 @@ public sealed partial class MainForm : Form
     System.Windows.Forms.Timer timer = null!;
     ToolTip? tipBench;
     Job? job;
+    readonly EngineRuntime runtime;
+    readonly Func<S3Config, IObjectStore> createStore;
     UiSettings ui = Settings.LoadUi();
 
-    public MainForm()
+    public MainForm(EngineRuntime runtime, Func<S3Config, IObjectStore> createStore)
     {
+        this.runtime = runtime;
+        this.createStore = createStore;
         I18n.SetLanguage(ui.Language);
         Theme.Load(ui.Theme, ui.FontScale);
 
@@ -590,6 +594,7 @@ public sealed partial class MainForm : Form
                     WarnIfNoBench(src);
                     job = Engine.StartArchive(new ArchiveRequest
                     {
+                        Runtime = runtime,
                         Source = src,
                         DestDir = dst,
                         Level = Level(),
@@ -612,12 +617,13 @@ public sealed partial class MainForm : Form
                     bool strip = false;
                     if (chkSubdir.Checked)
                     {
-                        strip = Engine.HasTopLevel(arc);
+                        strip = Engine.HasTopLevel(runtime.Tools, arc);
                         if (strip) Log(I18n.T("log.stripOn"));
                         else Log(I18n.T("log.stripOff"));
                     }
                     job = Engine.StartExtract(new ExtractRequest
                     {
+                        Runtime = runtime,
                         ArchivePath = arc,
                         OutDir = outDir,
                         Subdir = chkSubdir.Checked,
@@ -630,7 +636,6 @@ public sealed partial class MainForm : Form
                 {
                     var cfg = Settings.Load(cmbProfileUp.SelectedItem?.ToString());
                     if (string.IsNullOrEmpty(cfg.Endpoint)) throw new InvalidOperationException(I18n.T("status.notConfigured"));
-                    using var st0 = new Storage(cfg);
                     var src = txtUpSrc.Text.Trim();
                     var key = txtUpKey.Text.Trim().TrimStart('/');
                     if (string.IsNullOrEmpty(key))
@@ -648,11 +653,12 @@ public sealed partial class MainForm : Form
                     WarnIfNoBench(src);
                     job = Engine.StartArchive(new ArchiveRequest
                     {
+                        Runtime = runtime,
                         Source = src,
                         Level = Level(),
                         Threads = (int)numThreads.Value,
                         GitIgnorePath = txtExcludeUp.Text,
-                        Storage = new Storage(cfg),
+                        Storage = createStore(cfg),
                         Key = key,
                         PartMb = partMb,
                         Multipart = multipart,
@@ -679,10 +685,11 @@ public sealed partial class MainForm : Form
                     if (string.IsNullOrEmpty(outDir)) throw new InvalidOperationException(I18n.T("lbl.restoreTo"));
                     job = Engine.StartExtract(new ExtractRequest
                     {
+                        Runtime = runtime,
                         OutDir = outDir,
                         Subdir = chkSubdir2.Checked,
                         StripTop = chkSubdir2.Checked,
-                        Storage = new Storage(cfg),
+                        Storage = createStore(cfg),
                         Key = key,
                         ExtractMode = ExtractValue(cmbExtract.SelectedIndex),
                     }, new Progress<JobState>(OnProgress));
@@ -927,7 +934,11 @@ public sealed partial class MainForm : Form
     {
         JobResult r;
         try { r = await started.Completion; }
-        catch (Exception ex) { r = new JobResult { Ok = false, Error = ex.Message }; }
+        catch (Exception ex)
+        {
+            var failure = ex is JobException je ? je.Failure : new JobError(JobErrorKind.Internal, ex.Message);
+            r = new JobResult { Ok = false, Failure = failure };
+        }
 
         var finished = started;
         job = null;
@@ -965,7 +976,7 @@ public sealed partial class MainForm : Form
         if (finished.Kind == "archive" && chkVerify.Checked)
         {
             Log(I18n.T("log.verifying"));
-            bool ok = await Task.Run(() => Cli.Verify(r.Volumes.Count > 0 ? r.Volumes[0] : r.Final, r.Volumes));
+            bool ok = await Task.Run(() => Engine.Verify(runtime.Tools, r.Volumes.Count > 0 ? r.Volumes[0] : r.Final, r.Volumes));
             Log(ok ? I18n.T("log.verifyOk") : I18n.T("log.verifyFail"), ok ? Color.SeaGreen : Color.Firebrick);
             SetStatus((ok ? I18n.T("status.verifyOk") : I18n.T("status.verifyFail")) + r.Final, ok ? Color.SeaGreen : Color.Firebrick);
         }

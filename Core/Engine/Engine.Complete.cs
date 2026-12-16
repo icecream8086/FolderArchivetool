@@ -8,12 +8,12 @@ namespace FolderArchiver;
 public static partial class Engine
 {
     /// 完工判定与收尾：从原来 96 行的 lambda 提出来的具名方法（好读、好测、好改）
-    static Func<JobResult> MakeArchiveComplete(Job job, ArchiveCtx ctx, Storage? s3, string? key, int partMb, int upThreads)
+    static Func<JobResult> MakeArchiveComplete(Job job, ArchiveCtx ctx, IObjectStore? s3, string? key, int partMb, int upThreads)
     {
         return () =>
         {
-            if (!string.IsNullOrEmpty(job.Pipe.Error))
-                return Fail(job, I18n.T("e.archiveFailed", 1, 0) + "；" + job.Pipe.Error);
+            if (job.Pipe.Error != null)
+                return Fail(job, new JobError(JobErrorKind.ArchiveTool, I18n.T("e.archiveFailed", 1, 0), job.Pipe.Error));
 
             var res = new JobResult
             {
@@ -30,7 +30,7 @@ public static partial class Engine
             int rcZ = job.Stream.Zstd == null ? 0 : (job.Stream.Zstd.HasExited ? job.Stream.Zstd.ExitCode : -1);
             if (rcT != 0 || rcZ != 0)
             {
-                res.Error = I18n.T("e.archiveFailed", rcT, rcZ) + (job.Warn.Count > 0 ? "；" + job.Warn[^1] : "");
+                res.Failure = new JobError(JobErrorKind.ArchiveTool, I18n.T("e.archiveFailed", rcT, rcZ), job.RootFailure());
                 if (!ctx.ToS3)
                 {
                     try { job.Stream.Part?.Dispose(); if (File.Exists(ctx.PendingPart)) File.Delete(ctx.PendingPart); } catch { }
@@ -49,7 +49,7 @@ public static partial class Engine
                 // 必须等上传真正结束：以前只检查 IsFaulted，CLI 会立刻报“完成”（0 B / 条目 0），
                 // 进程随后退出把上传取消掉（对象要么不存在、要么 0 字节）。
                 try { job.Stream.Upload?.GetAwaiter().GetResult(); }
-                catch (Exception eu) { return Fail(job, I18n.T("e.uploadFailed", eu.GetBaseException().Message)); }
+                catch (Exception eu) { return Fail(job, new JobError(JobErrorKind.Upload, I18n.T("e.uploadFailed", eu.GetBaseException().Message))); }
                 res.Bytes = job.St.OutBytes;
                 res.Parts = job.UploadParts;
                 res.Ok = true;
@@ -65,7 +65,7 @@ public static partial class Engine
                     ? FinishVolumes(job, res, ctx)
                     : FinishSingleFile(job, res, ctx);
             }
-            catch (Exception e2) { res.Error = I18n.T("e.renameFailed", e2.Message); return res; }
+            catch (Exception e2) { res.Failure = new JobError(JobErrorKind.Rename, I18n.T("e.renameFailed", e2.Message)); return res; }
         };
     }
 
@@ -73,7 +73,7 @@ public static partial class Engine
     static JobResult FinishVolumes(Job job, JobResult res, ArchiveCtx ctx)
     {
         var vols = job.Stream.PartVol!.Files;
-        if (vols.Count == 0) { res.Error = I18n.T("e.noVolumes"); return res; }
+        if (vols.Count == 0) { res.Failure = new JobError(JobErrorKind.NoVolumes, I18n.T("e.noVolumes")); return res; }
 
         var finalVols = new List<string>();
         long total = 0;
@@ -118,12 +118,12 @@ public static partial class Engine
         return res;
     }
 
-    static JobResult Fail(Job job, string error) => new()
+    static JobResult Fail(Job job, JobError error) => new()
     {
         Ok = false,
         Final = job.Final,
         Seconds = Math.Round(job.St.Elapsed, 1),
         Warnings = job.Warn.ToList(),
-        Error = error,
+        Failure = error,
     };
 }

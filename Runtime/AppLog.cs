@@ -54,7 +54,7 @@ public static class AppLog
     static LogEventLevel ParseLevel(string s)
         => Enum.TryParse<LogEventLevel>(s, true, out var lv) ? lv : LogEventLevel.Information;
 
-    public static void Write(LogEventLevel lv, string msg, Exception ex = null)
+    public static void Write(LogEventLevel lv, string msg, Exception? ex = null)
     {
         try { logger.Write(lv, ex, msg); } catch { }
     }
@@ -76,20 +76,11 @@ public static class AppLog
         if (EchoUiToConsole) { try { Console.WriteLine(m); } catch { } }
     }
     public static void Warn(string m) => Write(LogEventLevel.Warning, m);
-    public static void Error(string m, Exception ex = null) => Write(LogEventLevel.Error, m, ex);
-    public static void Fatal(string m, Exception ex = null) => Write(LogEventLevel.Fatal, m, ex);
+    public static void Error(string m, Exception? ex = null) => Write(LogEventLevel.Error, m, ex);
+    public static void Fatal(string m, Exception? ex = null) => Write(LogEventLevel.Fatal, m, ex);
 
     public static void Close()
     {
         try { (logger as IDisposable)?.Dispose(); } catch { }
     }
-}
-
-public sealed class LogSettings
-{
-    public string Level = "Information";     // Verbose|Debug|Information|Warning|Error|Fatal
-    public string Path = "logs/FolderArchiver.log"; // 相对路径 = exe 同目录；留空 = 不写文件
-    public string Rolling = "day";           // hour|day|month|size|none
-    public int MaxMb = 10;                   // rolling = size 时单片上限
-    public int Retained = 7;                 // 保留文件数
 }

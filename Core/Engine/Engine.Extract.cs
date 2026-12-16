@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -22,22 +21,25 @@ public static partial class Engine
         var key = r.Key;
         var extractMode = r.ExtractMode;
         bool fromS3 = s3 != null;
-        var job = new Job { Kind = fromS3 ? "extractS3" : "extract" };
-        if (string.IsNullOrEmpty(outDir)) throw new InvalidOperationException(I18n.T("e.pickOutDir"));
+        var job = new Job { Kind = fromS3 ? "extractS3" : "extract", Runtime = r.Runtime };
+        job.St.Clock = r.Runtime.Clock;
+        job.St.StartTimestamp = r.Runtime.Clock.GetTimestamp();
+        job.St.LastTick = job.St.StartTimestamp;
+        if (string.IsNullOrEmpty(outDir)) throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.pickOutDir")));
         Directory.CreateDirectory(outDir);
         var outFull = Path.GetFullPath(outDir).TrimEnd('\\');
 
         string baseName;
         if (fromS3)
         {
-            if (string.IsNullOrEmpty(key)) throw new InvalidOperationException(I18n.T("e.needKey"));
-            key = s3!.Config.ResolveKey(key);
-            if (string.IsNullOrEmpty(key)) throw new InvalidOperationException(I18n.T("e.needKey"));
+            if (string.IsNullOrEmpty(key)) throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.needKey")));
+            key = s3!.ResolveKey(key);
+            if (string.IsNullOrEmpty(key)) throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.needKey")));
             baseName = Path.GetFileName(key.TrimEnd('/'));
         }
         else
         {
-            if (string.IsNullOrEmpty(archivePath) || !File.Exists(archivePath)) throw new InvalidOperationException(I18n.T("e.archiveMissing"));
+            if (string.IsNullOrEmpty(archivePath) || !File.Exists(archivePath)) throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.archiveMissing")));
             baseName = Path.GetFileName(archivePath);
             if (Volumes.LooksLikeVolume(baseName)) baseName = Volumes.VolRxRemove(baseName);
         }
@@ -46,7 +48,7 @@ public static partial class Engine
 
         string target = subdir ? Path.Combine(outFull, baseName) : outFull;
         job.Final = target;
-        job.DisplaySource = fromS3 ? "s3://" + s3!.Config.Bucket + "/" + (key ?? "")
+        job.DisplaySource = fromS3 ? s3!.LocationPrefix + (key ?? "")
                                     : Path.GetFullPath(archivePath ?? "");
 
         Stream source;
@@ -101,14 +103,20 @@ public static partial class Engine
             job.St.TotalBytes = new FileInfo(archivePath).Length;
             foreach (var seg in segInfo.Segments)
             {
-                var z = Start(ZstdExe(), new[] { "--no-progress", "-dc", "-q" }, null, true, true, true);
-                var t = Start(TarExe(), tarArgs, null, false, true, true);
+                var z = StartZstd(job, new[] { "--no-progress", "-dc", "-q" }, null, true, true, true);
+                var t = StartTar(job, tarArgs, null, false, true, true);
                 job.Seg.Zstds.Add(z);
                 job.Seg.Tars.Add(t);
 
                 var off = seg.Offset; var len = seg.Length;
                 var pumpIn = new Thread(() =>
                 {
+                    void Fail(JobErrorKind kind, Exception ex)
+                    {
+                        var err = new JobError(kind, "pipe: " + ex.Message);
+                        job.RecordFailure(err);
+                        lock (job.Warn) job.Warn.Add(err.Message);
+                    }
                     try
                     {
                         using var fs = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -117,20 +125,25 @@ public static partial class Engine
                         long left = len;
                         while (left > 0)
                         {
-                            int n = fs.Read(buf, 0, (int)Math.Min(buf.Length, left));
+                            int n;
+                            try { n = fs.Read(buf, 0, (int)Math.Min(buf.Length, left)); }
+                            catch (Exception ex) { Fail(JobErrorKind.InputIo, ex); break; }
                             if (n <= 0) break;
-                            z.StandardInput.BaseStream.Write(buf, 0, n);
+                            try { z.StandardInput.Write(buf, 0, n); }
+                            catch (Exception ex) { Fail(JobErrorKind.Pipe, ex); break; }
                             left -= n;
                         }
-                        z.StandardInput.BaseStream.Flush();
-                        z.StandardInput.Close();
+                        try { z.StandardInput.Flush(); z.StandardInput.Close(); } catch { }
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        Fail(JobErrorKind.InputIo, ex);
+                    }
                 }) { IsBackground = true };
                 pumpIn.Start();
                 job.Seg.Threads.Add(pumpIn);
 
-                var pumpMid = Copy(z.StandardOutput.BaseStream, new TailEofStream(t.StandardInput.BaseStream), job.St, true, job.Warn);
+                var pumpMid = Copy(job, z.StandardOutput, new TailEofStream(t.StandardInput), true, JobErrorKind.Pipe);
                 job.Seg.Threads.Add(pumpMid);
                 job.Seg.Threads.Add(Lines(t.StandardError, job.St, job.Warn));
                 job.Seg.Threads.Add(Lines(z.StandardError, job.St, job.Warn));
@@ -145,20 +158,20 @@ public static partial class Engine
                 {
                     var tb = job.Seg.Tars.Select((x, i) => i + ":" + (x.HasExited ? x.ExitCode : -99)).Where(s => !s.EndsWith(":0"));
                     var zb = job.Seg.Zstds.Select((x, i) => i + ":" + (x.HasExited ? x.ExitCode : -99)).Where(s => !s.EndsWith(":0"));
-                    AppLog.Warn("段诊断 tar[" + string.Join(",", tb) + "] zstd[" + string.Join(",", zb) + "]");
+                    job.Runtime.Reporter.Warn("段诊断 tar[" + string.Join(",", tb) + "] zstd[" + string.Join(",", zb) + "]");
                 }
-                if (bad > 0) res.Error = I18n.T("e.segFailed", bad);
+                if (bad > 0) res.Failure = new JobError(JobErrorKind.Segments, I18n.T("e.segFailed", bad), job.RootFailure());
                 else res.Ok = true;
                 return res;
             };
             AttachMonitor(job, false, false, null, target, progress);
             return job;
         }
-        job.Stream.Tar = Start(TarExe(), tarArgs, null, false, true, true);
-        job.Stream.Zstd = Start(ZstdExe(), new[] { "--no-progress", "-dc" }, null, true, true, true);
+        job.Stream.Tar = StartTar(job, tarArgs, null, false, true, true);
+        job.Stream.Zstd = StartZstd(job, new[] { "--no-progress", "-dc" }, null, true, true, true);
 
-        job.Stream.P1 = Copy(source, job.Stream.Zstd.StandardInput.BaseStream, job.St, true, job.Warn);
-        job.Stream.P2 = Copy(job.Stream.Zstd.StandardOutput.BaseStream, job.Stream.Tar.StandardInput.BaseStream, job.St, false, job.Warn);
+        job.Stream.P1 = Copy(job, source, job.Stream.Zstd.StandardInput, true, fromS3 ? JobErrorKind.Storage : JobErrorKind.InputIo);
+        job.Stream.P2 = Copy(job, job.Stream.Zstd.StandardOutput, job.Stream.Tar.StandardInput, false, JobErrorKind.Pipe);
         job.Stream.L1 = Lines(job.Stream.Tar.StandardError, job.St, job.Warn);
         job.Stream.L2 = Lines(job.Stream.Zstd.StandardError, job.St, job.Warn);
 
@@ -174,9 +187,7 @@ public static partial class Engine
             int rcZ = job.Stream.Zstd.HasExited ? job.Stream.Zstd.ExitCode : -1;
             if (rcT != 0 || rcZ != 0)
             {
-                var cause = job.Warn.FirstOrDefault(w => w.StartsWith("pipe:", StringComparison.Ordinal))
-                            ?? (job.Warn.Count > 0 ? job.Warn[^1] : "");
-                res.Error = I18n.T("e.extractFailed", rcZ, rcT) + (cause.Length > 0 ? "；" + cause : "");
+                res.Failure = new JobError(JobErrorKind.ExtractTool, I18n.T("e.extractFailed", rcZ, rcT), job.RootFailure());
                 if (subdir) { try { if (Directory.Exists(target)) Directory.Delete(target, true); } catch { } }
                 return res;
             }

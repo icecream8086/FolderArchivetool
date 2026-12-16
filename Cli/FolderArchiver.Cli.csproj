@@ -11,7 +11,13 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="System.CommandLine" Version="3.0.1" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Core\FolderArchiver.Core.csproj" />
+    <ProjectReference Include="..\Runtime\FolderArchiver.Runtime.csproj" />
+    <ProjectReference Include="..\Storage\FolderArchiver.Storage.csproj" />
   </ItemGroup>
 
   <!-- CLI 是独立进程：它自己的 bin\ 里也要有 tar/zstd（运行时按 exe 目录查找） -->

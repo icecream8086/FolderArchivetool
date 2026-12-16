@@ -21,10 +21,10 @@ public static partial class Bench
             Cores = Environment.ProcessorCount,
         };
         var files = SampleFiles(srcDir, 2048, 8L << 20);
-        MinRunMs(Engine.TarExe(), new[] { "--version" }, 1);     // 预热（首次冷启动虚高）
-        MinRunMs(Engine.ZstdExe(), new[] { "--version" }, 1);
-        d.SpawnTarMs = MinRunMs(Engine.TarExe(), new[] { "--version" }, 3);
-        d.SpawnZstdMs = MinRunMs(Engine.ZstdExe(), new[] { "--version" }, 3);
+        MinRunMs(ToolLocator.Tar(), new[] { "--version" }, 1);     // 预热（首次冷启动虚高）
+        MinRunMs(ToolLocator.Zstd(), new[] { "--version" }, 1);
+        d.SpawnTarMs = MinRunMs(ToolLocator.Tar(), new[] { "--version" }, 3);
+        d.SpawnZstdMs = MinRunMs(ToolLocator.Zstd(), new[] { "--version" }, 3);
 
         long sampleBytes = 0;
         foreach (var f in files) sampleBytes += Math.Min(f.len, 4L << 20);
@@ -188,7 +188,7 @@ public static partial class Bench
             {
                 var listPath = Path.Combine(work, "list.txt");
                 Engine.WriteFileList(listPath, files.Select(f => f.rel));
-                var (rc, _, err) = RunProc(Engine.TarExe(), new[] { "-cf", sample, "-C", root, "-T", listPath }, 60000);
+                var (rc, _, err) = RunProc(ToolLocator.Tar(), new[] { "-cf", sample, "-C", root, "-T", listPath }, 60000);
                 if (rc != 0 || !File.Exists(sample) || new FileInfo(sample).Length == 0)
                 {
                     log?.Invoke(I18n.T("bench.sampleRaw", err ?? ""));
@@ -213,9 +213,9 @@ public static partial class Bench
                 double bestStream = 0, bestLane = 0;
                 for (int rep = 0; rep < 2; rep++)
                 {
-                    var (rc1, out1, _) = RunProc(Engine.ZstdExe(), new[] { "--no-progress", "-T" + cores, "-" + lv, "-c", sample }, 120000);
+                    var (rc1, out1, _) = RunProc(ToolLocator.Zstd(), new[] { "--no-progress", "-T" + cores, "-" + lv, "-c", sample }, 120000);
                     if (rc1 == 0 && inMb > 0) bestStream = Math.Max(bestStream, inMb / Work(out1.ms));
-                    var (rc2, out2, _) = RunProc(Engine.ZstdExe(), new[] { "--no-progress", "-T2", "-" + lv, "-c", sample }, 120000);
+                    var (rc2, out2, _) = RunProc(ToolLocator.Zstd(), new[] { "--no-progress", "-T2", "-" + lv, "-c", sample }, 120000);
                     if (rc2 == 0 && inMb > 0) bestLane = Math.Max(bestLane, inMb / Work(out2.ms));
                     if (out2.len > 0 && inLen > 0) st.Ratio = Math.Round((double)out2.len / inLen, 3);
                 }

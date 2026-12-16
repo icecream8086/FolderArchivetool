@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -27,11 +26,11 @@ public static partial class Engine
     }
 
     /// 清掉缓存里陈旧的 fa-shard-* （本次目录除外；旧作业被 kill 时会残留，几十 GB 都可能）
-    static void CleanStaleShards(string keep)
+    static void CleanStaleShards(Job job, string keep)
     {
         try
         {
-            var root = Settings.CacheRoot();
+            var root = job.Runtime.CacheRoot;
             if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return;
             foreach (var d in Directory.EnumerateDirectories(root, "fa-shard-*"))
             {
@@ -39,9 +38,9 @@ public static partial class Engine
                 try
                 {
                     var last = Directory.GetLastWriteTime(d);
-                    if ((DateTime.Now - last).TotalMinutes < 10) continue;   // 可能还有别的作业在跑
+                    if ((job.Runtime.Clock.GetLocalNow().DateTime - last).TotalMinutes < 10) continue;   // 可能还有别的作业在跑
                     Directory.Delete(d, true);
-                    AppLog.Info("清理陈旧分片目录：" + d);
+                    job.Runtime.Reporter.Info("清理陈旧分片目录：" + d);
                 }
                 catch { }
             }
@@ -81,9 +80,9 @@ public static partial class Engine
             // 每条压缩车道给多少线程：车道多就少给（避免超额订阅），车道少就多给
             int zThreads = Math.Clamp(Environment.ProcessorCount / Math.Max(1, compLanes), 1, 4);
               Exception? pipeError = null;   // 车道异常以前被 catch 吞掉 → 空归档还报成功
-            var startedAt = Stopwatch.GetTimestamp();
+            var startedAt = job.Runtime.Clock.GetTimestamp();
             long peakBytes = 0;
-            AppLog.UiLine(I18n.T("ui.pipeStart", units.Length, lanes, compLanes, level));
+            job.Runtime.Reporter.UiLine(I18n.T("ui.pipeStart", units.Length, lanes, compLanes, level));
             var unitQ = new BlockingCollection<int>(units.Length);
             var shardQ = new BlockingCollection<(int idx, string path)>(Math.Max(2, lanes * 2));
             var frameQ = new BlockingCollection<Frame>(2);           // 写盘慢时最多压 2 帧在前面
@@ -110,7 +109,7 @@ public static partial class Engine
                         args.Add("-T"); args.Add(lists[idx]);
 
                         job.Pipe.Units[idx] = shardPath;          // 进度采样：看这个临时 tar 长多大
-                        using var tp = Start(TarExe(), args, null, false, true);
+                        using var tp = StartTar(job, args, null, false, true);
                         lock (job.Pipe.Procs) job.Pipe.Procs.Add(tp);
                         var err = new StringBuilder();
                         var drain = new Thread(() =>
@@ -215,7 +214,7 @@ public static partial class Engine
                     offset += len;
                     job.St.OutBytes = offset;
                     if (info.Segments.Count % 5 == 0 || info.Segments.Count == units.Length)
-                        AppLog.UiLine(I18n.T("ui.pipeProgress", info.Segments.Count, units.Length,
+                        job.Runtime.Reporter.UiLine(I18n.T("ui.pipeProgress", info.Segments.Count, units.Length,
                             totalBytes > 0 ? (int)(Math.Min(offset, totalBytes) * 100 / totalBytes) : 0, info.Segments.Count));
                     if (f.Direct != null) { try { File.Delete(f.Direct); } catch { } }
                 }
@@ -238,11 +237,11 @@ public static partial class Engine
                 if (!job.Cancelled)
                 {
                     try { Directory.Delete(dir, true); } catch { }
-                    double sec = Stopwatch.GetElapsedTime(startedAt).TotalSeconds;
-                    AppLog.Info(I18n.T("e.framesDone", info.Segments.Count, info.TotalBytes));
+                    double sec = job.Runtime.Clock.GetElapsedTime(startedAt).TotalSeconds;
+                    job.Runtime.Reporter.Info(I18n.T("e.framesDone", info.Segments.Count, info.TotalBytes));
                     double outMb = info.TotalBytes / 1048576.0;
               if (pipeError != null) throw new IOException(I18n.T("e.pipeFailed", pipeError.Message), pipeError);
-                    AppLog.UiLine(I18n.T("ui.pipeDone", info.Segments.Count, sec.ToString("0.0"),
+                    job.Runtime.Reporter.UiLine(I18n.T("ui.pipeDone", info.Segments.Count, sec.ToString("0.0"),
                         (peakBytes / 1048576.0).ToString(outMb < 1 || peakBytes < 1048576 ? "0.00" : "0.0"),
                         outMb.ToString(outMb < 1 ? "0.00" : "0.0"),
                         (sec > 0 ? (totalBytes / 1048576.0 / sec).ToString("0") : "0"),
@@ -251,28 +250,28 @@ public static partial class Engine
             }
         }).ContinueWith(t =>
         {
-            if (t.IsFaulted && string.IsNullOrEmpty(job.Pipe.Error))
-                job.Pipe.Error = t.Exception?.GetBaseException().Message ?? I18n.T("e.unknown");
+            if (t.IsFaulted && job.Pipe.Error == null)
+                job.Pipe.Error = new JobError(JobErrorKind.Pipe, t.Exception?.GetBaseException().Message ?? I18n.T("e.unknown"));
         });
     }
 
     /// zstd 压缩：从任意源流压到任意目标流（-T1 因为多条车道并发，避免线程互相抢）
     static void CompressTo(Stream source, Stream target, int level, int threads, Job job)
     {
-        using var zp = Start(ZstdExe(), new[] { "--no-progress", "-T" + Math.Clamp(threads, 1, 8), "-" + level, "-c" }, null, true, true, true);
+        using var zp = StartZstd(job, new[] { "--no-progress", "-T" + Math.Clamp(threads, 1, 8), "-" + level, "-c" }, null, true, true, true);
         lock (job.Pipe.Procs) job.Pipe.Procs.Add(zp);
         var feed = new Thread(() =>
         {
             try
             {
-                source.CopyTo(zp.StandardInput.BaseStream, 1 << 20);
-                zp.StandardInput.BaseStream.Flush();
+                source.CopyTo(zp.StandardInput, 1 << 20);
+                zp.StandardInput.Flush();
                 zp.StandardInput.Close();
             }
             catch { }
         }) { IsBackground = true };
         feed.Start();
-        zp.StandardOutput.BaseStream.CopyTo(target, 1 << 20);
+        zp.StandardOutput.CopyTo(target, 1 << 20);
         feed.Join(600000);
         zp.WaitForExit();
         if (zp.ExitCode != 0) throw new IOException(I18n.T("e.framesFailed", 0, zp.ExitCode));

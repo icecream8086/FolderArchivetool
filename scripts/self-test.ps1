@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
   FolderArchiver 自测：CI 与本地共用（PowerShell 5.1 与 7 都能跑）。
   覆盖：构建 -> numtest -> 单流/流水/公平/分卷 归档 -> 解包哈希比对 -> tar -tf / zstd -t -> 基准 -> showconfig
@@ -39,9 +39,10 @@ function HashList([string]$dir) {
 $proj = Join-Path $root 'Gui\FolderArchiver.Gui.csproj'
 $cliProj = Join-Path $root 'Cli\FolderArchiver.Cli.csproj'
 # CLI 是独立控制台程序：自测只跑它（GUI 进程不承载命令行入口，避免弹窗）
+# 优先普通 build 输出：RID 子目录（win-x64）可能是上次 publish 留下的旧产物，会测到旧代码
 $cliCandidates = @(
-  (Join-Path $root ('Cli\bin\' + $Configuration + '\net11.0\win-x64')),
-  (Join-Path $root ('Cli\bin\' + $Configuration + '\net11.0'))
+  (Join-Path $root ('Cli\bin\' + $Configuration + '\net11.0')),
+  (Join-Path $root ('Cli\bin\' + $Configuration + '\net11.0\win-x64'))
 )
 $outDir = $cliCandidates | Where-Object { Test-Path (Join-Path $_ 'FolderArchiver.Cli.exe') } | Select-Object -First 1
 if (-not $outDir) { $outDir = $cliCandidates[-1] }
