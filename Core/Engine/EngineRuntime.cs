@@ -1,16 +1,34 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading.Tasks;
 
 namespace FolderArchiver;
 
-/// 作业日志/界面文本的出口（Core 不直接碰 Serilog/Console）。
+/// 作业事件出口：日志、界面行与进度统一从这里出（Core 不直接碰 Serilog/Console/IProgress）。
 public interface IJobReporter
 {
     void Info(string message);
     void Warn(string message);
     void Error(string message, Exception? ex = null);
     void UiLine(string message);
+    void Progress(JobState state);
+}
+
+/// 后台工作线程句柄（Thread 的受控子集）。
+public interface IJobWorker : IDisposable
+{
+    bool IsAlive { get; }
+    void Join(int millisecondsTimeout);
+}
+
+/// 作业执行器端口：线程、Task 与休眠统一从这里走，测试可替换。
+public interface IJobExecutor
+{
+    IJobWorker StartThread(Action work, string name, bool background = true);
+    Task Run(Action work);
+    Task Run(Func<Task> work);
+    void Sleep(int milliseconds);
 }
 
 /// 启动一个外部工具进程所需的全部参数（tar/zstd 的二进制查找交给 IToolRunner）。
@@ -50,6 +68,7 @@ public sealed class EngineRuntime
     public required IToolRunner Tools { get; init; }
     public required IJobReporter Reporter { get; init; }
     public required IBenchmark Benchmark { get; init; }
+    public required IJobExecutor Executor { get; init; }
     public string CacheRoot { get; init; } = Path.GetTempPath();
     public TimeProvider Clock { get; init; } = TimeProvider.System;
 }

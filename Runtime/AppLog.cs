@@ -63,18 +63,6 @@ public static class AppLog
     public static void Debug(string m) => Write(LogEventLevel.Debug, m);
     public static void Info(string m) => Write(LogEventLevel.Information, m);
 
-    /// 界面（日志框）订阅：算法状态、测机器进度这类“用户该看见”的东西走这里，
-    /// 引擎的细碎日志仍只进文件
-    public static Action<string>? Ui;
-    public static bool EchoUiToConsole;      // CLI 模式下同时打到控制台
-
-    /// 用户可见的一行：写日志文件 + 推给界面/控制台
-    public static void UiLine(string m)
-    {
-        Write(LogEventLevel.Information, m);
-        try { Ui?.Invoke(m); } catch { }
-        if (EchoUiToConsole) { try { Console.WriteLine(m); } catch { } }
-    }
     public static void Warn(string m) => Write(LogEventLevel.Warning, m);
     public static void Error(string m, Exception? ex = null) => Write(LogEventLevel.Error, m, ex);
     public static void Fatal(string m, Exception? ex = null) => Write(LogEventLevel.Fatal, m, ex);

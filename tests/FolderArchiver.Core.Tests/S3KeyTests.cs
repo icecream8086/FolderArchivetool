@@ -81,4 +81,14 @@ public class S3KeyTests
         Assert.Equal("archives/b/x", c.ObjectKey("b/x"));
         Assert.Equal("archives/archives/x", c.ObjectKey("archives/archives/x"));
     }
+
+    [Fact]
+    public void ObjectKey_ParseNormalizesAndRejectsIllegal()
+    {
+        Assert.Equal("a/b", ObjectKey.Parse("/a/b").Value);
+        Assert.Equal("x.tar.zst.001", ObjectKey.Parse("x.tar.zst").Append(".001").Value);
+        Assert.Throws<JobException>(() => ObjectKey.Parse(""));
+        Assert.Throws<JobException>(() => ObjectKey.Parse("/"));
+        Assert.Throws<JobException>(() => ObjectKey.Parse("a\0b"));
+    }
 }

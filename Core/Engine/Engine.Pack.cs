@@ -75,7 +75,7 @@ public static partial class Engine
             lists[i] = lp;
         }
 
-        job.Pipe.Task = Task.Run(() =>
+        job.Pipe.Task = job.Runtime.Executor.Run(() =>
         {
             // 每条压缩车道给多少线程：车道多就少给（避免超额订阅），车道少就多给
             int zThreads = Math.Clamp(Environment.ProcessorCount / Math.Max(1, compLanes), 1, 4);
@@ -92,13 +92,13 @@ public static partial class Engine
             var tarTasks = new List<Task>();
             for (int lane = 0; lane < lanes; lane++)
             {
-                tarTasks.Add(Task.Run(() =>
+                tarTasks.Add(job.Runtime.Executor.Run(() =>
                 {
                     foreach (var idx in unitQ.GetConsumingEnumerable())
                     {
                         if (job.Cancelled) return;
                         // 背压：临时 tar 是「原样大小」，限制在飞总量，别把缓存盘（常是 C:）顶爆
-                        while (!job.Cancelled && InflightBytes(job) > InflightCapBytes) Thread.Sleep(120);
+                        while (!job.Cancelled && InflightBytes(job) > InflightCapBytes) job.Runtime.Executor.Sleep(120);
                         if (job.Cancelled) return;
 
                         var shardPath = Path.Combine(dir, "u" + idx + ".tar");
@@ -112,12 +112,11 @@ public static partial class Engine
                         using var tp = StartTar(job, args, null, false, true);
                         lock (job.Pipe.Procs) job.Pipe.Procs.Add(tp);
                         var err = new StringBuilder();
-                        var drain = new Thread(() =>
+                        var drain = job.Runtime.Executor.StartThread(() =>
                         {
                             try { string? l; while ((l = tp.StandardError.ReadLine()) != null) if (err.Length < 2000) err.AppendLine(l); }
                             catch { }
-                        }) { IsBackground = true };
-                        drain.Start();
+                        }, "fa-tar-stderr");
                         tp.WaitForExit();
                         drain.Join(3000);
                         job.Pipe.Units.TryRemove(idx, out _);
@@ -140,7 +139,7 @@ public static partial class Engine
             var compTasks = new List<Task>();
             for (int c = 0; c < Math.Max(1, compLanes); c++)
             {
-                compTasks.Add(Task.Run(() =>
+                compTasks.Add(job.Runtime.Executor.Run(() =>
                 {
                     foreach (var (idx, path) in shardQ.GetConsumingEnumerable())
                     {
@@ -170,7 +169,7 @@ public static partial class Engine
                 }));
             }
 
-            _ = Task.Run(async () =>
+            _ = job.Runtime.Executor.Run(async () =>
             {
               try { await Task.WhenAll(tarTasks); } catch (Exception ex) { pipeError ??= ex; }
                 shardQ.CompleteAdding();
@@ -179,7 +178,7 @@ public static partial class Engine
             });
 
             // 进度：正在写的临时 tar 的当前长度 ≈ 已打包源字节（几十秒才打完一个 unit 时也看得见在动）
-            var progressThread = new Thread(() =>
+            var progressThread = job.Runtime.Executor.StartThread(() =>
             {
                 while (!job.Cancelled)
                 {
@@ -190,10 +189,9 @@ public static partial class Engine
                     // 退出条件：所有 unit 的源字节都记完，且没有在飞的临时 tar
                     // （原来写成 frameQ/Pipe.Units 都空就 break —— 一开始就是空的，线程立刻退出，进度和峰值全 0）
                     if (Interlocked.Read(ref job.Pipe.DoneBytes) >= totalBytes && job.Pipe.Units.IsEmpty) break;
-                    Thread.Sleep(200);
+                    job.Runtime.Executor.Sleep(200);
                 }
-            }) { IsBackground = true };
-            progressThread.Start();
+            }, "fa-pipe-progress");
 
             long offset = 0;
             try
@@ -260,7 +258,7 @@ public static partial class Engine
     {
         using var zp = StartZstd(job, new[] { "--no-progress", "-T" + Math.Clamp(threads, 1, 8), "-" + level, "-c" }, null, true, true, true);
         lock (job.Pipe.Procs) job.Pipe.Procs.Add(zp);
-        var feed = new Thread(() =>
+        var feed = job.Runtime.Executor.StartThread(() =>
         {
             try
             {
@@ -269,8 +267,7 @@ public static partial class Engine
                 zp.StandardInput.Close();
             }
             catch { }
-        }) { IsBackground = true };
-        feed.Start();
+        }, "fa-compress-feed");
         zp.StandardOutput.CopyTo(target, 1 << 20);
         feed.Join(600000);
         zp.WaitForExit();

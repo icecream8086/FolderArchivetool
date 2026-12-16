@@ -33,12 +33,27 @@ public class OutputNameTests
 
     [Fact]
     public void ExistingTarget_IsRenamed_NotOverwritten()
-{
+    {
         var taken = new[] { "tree_20261211_194512.tar.zst", "mine.tar.zst" };
         Func<string, bool> exists = n => Array.IndexOf(taken, n) >= 0;
 
         Assert.Equal("tree_20261211_194512_2.tar.zst", OutputName.Resolve(null, "tree", T0, exists));
         Assert.Equal("mine_2.tar.zst", OutputName.Resolve("mine.tar.zst", "tree", T0, exists));
+    }
+
+    [Fact]
+    public void ManualZstName_Collision_AppendsSuffixBeforeZst()
+    {
+        var taken = new[] { "mine.zst", "mine_2.zst" };
+        Func<string, bool> exists = n => Array.IndexOf(taken, n) >= 0;
+        Assert.Equal("mine_3.zst", OutputName.Resolve("mine.zst", "tree", T0, exists));
+        Assert.Equal("mine_2.zst", OutputName.Resolve("mine.zst", "tree", T0, n => n == "mine.zst"));
+    }
+
+    [Fact]
+    public void ManualZstName_Uppercase_PreservesSuffix()
+    {
+        Assert.Equal("X_2.ZST", OutputName.Resolve("X.ZST", "tree", T0, n => n == "X.ZST"));
     }
 
     [Fact]

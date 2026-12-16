@@ -57,7 +57,7 @@ public sealed class Job : IDisposable
         public IToolProcess? Tar, Zstd;
         public Stream? Part;
         public VolumeWriter? PartVol;
-        public Thread? P1, P2, L1, L2;
+        public IJobWorker? P1, P2, L1, L2;
         public Task? Upload;
         public Stream? S3Stream;
     }
@@ -67,7 +67,7 @@ public sealed class Job : IDisposable
     {
         public readonly List<IToolProcess> Zstds = new();
         public readonly List<IToolProcess> Tars = new();
-        public readonly List<Thread> Threads = new();
+        public readonly List<IJobWorker> Threads = new();
         public SegmentsInfo? Info;
     }
 
@@ -88,7 +88,7 @@ public sealed class Job : IDisposable
 
     // ---- 作业参数与产物 ----
     internal int VolumeMb;
-    internal Thread? Monitor;
+    internal IJobWorker? Monitor;
     internal List<string> Warn = new();
     internal Func<JobResult> Complete = () => new JobResult();
     internal int UploadParts;
@@ -149,6 +149,7 @@ public sealed class Job : IDisposable
         try { if (Stream.Tar != null && !Stream.Tar.HasExited) Stream.Tar.Kill(true); } catch { }
         try { if (Stream.Zstd != null && !Stream.Zstd.HasExited) Stream.Zstd.Kill(true); } catch { }
         lock (Pipe.Procs) foreach (var p in Pipe.Procs) { try { if (!p.HasExited) p.Kill(true); } catch { } }
+        foreach (var p in Seg.Zstds.Concat(Seg.Tars)) { try { if (!p.HasExited) p.Kill(true); } catch { } }
     }
 
     public void Dispose()
@@ -331,10 +332,10 @@ public static partial class Engine
         protected override void Dispose(bool disposing) { if (disposing) { try { Close(); } catch { } } base.Dispose(disposing); }
     }
 
-    static Thread Copy(Job job, Stream from, Stream to, bool count,
+    static IJobWorker Copy(Job job, Stream from, Stream to, bool count,
         JobErrorKind readKind = JobErrorKind.Pipe, JobErrorKind writeKind = JobErrorKind.Pipe)
     {
-        var t = new Thread(() =>
+        return job.Runtime.Executor.StartThread(() =>
         {
             var buf = Pool.Rent(1 << 20);
             try
@@ -361,34 +362,30 @@ public static partial class Engine
                 Pool.Return(buf);
                 try { to.Flush(); to.Close(); } catch { }
             }
-        }) { IsBackground = true };
-        t.Start();
-        return t;
+        }, "fa-pipe-copy");
     }
 
-    static Thread Lines(StreamReader sr, JobState st, List<string> warn)
+    static IJobWorker Lines(Job job, StreamReader sr, string name)
     {
-        var t = new Thread(() =>
+        return job.Runtime.Executor.StartThread(() =>
         {
             try
             {
                 string? line;
                 while ((line = sr.ReadLine()) != null)
                 {
-                    Interlocked.Increment(ref st.Entries);
+                    Interlocked.Increment(ref job.St.Entries);
                     if (line.StartsWith("tar:") || line.StartsWith("tar.exe:") || line.StartsWith("zstd:"))
-                        lock (warn) warn.Add(line);
+                        lock (job.Warn) job.Warn.Add(line);
                 }
             }
             catch { }
-        }) { IsBackground = true };
-        t.Start();
-        return t;
+        }, name);
     }
 
-    static void AttachMonitor(Job job, bool toS3, bool staged, string pendingPart, string pendingFinal, IProgress<JobState>? progress = null)
+    static void AttachMonitor(Job job, bool toS3, bool staged, string? pendingPart, string? pendingFinal)
     {
-        job.Monitor = new Thread(() =>
+        job.Monitor = job.Runtime.Executor.StartThread(() =>
         {
             var clock = job.Runtime.Clock;
             var reporter = job.Runtime.Reporter;
@@ -400,10 +397,10 @@ public static partial class Engine
                 while (clock.GetUtcNow() < deadline)
                 {
 
-                    if (progress != null && clock.GetElapsedTime(lastReport).TotalMilliseconds >= 250)
+                    if (clock.GetElapsedTime(lastReport).TotalMilliseconds >= 250)
                     {
                         Tick(job);
-                        try { progress.Report(job.St); } catch { }
+                        try { reporter.Progress(job.St); } catch { }
                         lastReport = clock.GetTimestamp();
                     }
 
@@ -412,7 +409,7 @@ public static partial class Engine
                     bool segExit = job.Seg.Tars.Count == 0 || job.Seg.Tars.All(x => x.HasExited);
                     bool pipeExit = job.Pipe.Task == null || job.Pipe.Task.IsCompleted;
                     if (tExit && zExit && segExit && pipeExit) break;
-                    Thread.Sleep(150);
+                    job.Runtime.Executor.Sleep(150);
                 }
                 job.Stream.P1?.Join(10000);
                 job.Stream.P2?.Join(10000);
@@ -455,8 +452,7 @@ public static partial class Engine
                 catch { }
                 job.Finish(job.Result ?? new JobResult { Ok = false, Failure = new JobError(JobErrorKind.Unknown, I18n.T("e.unknown")) });
             }
-        }) { IsBackground = true };
-        job.Monitor.Start();
+        }, "fa-monitor");
     }
 
 

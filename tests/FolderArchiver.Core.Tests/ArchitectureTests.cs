@@ -93,7 +93,18 @@ public class ArchitectureTests
             Assert.Contains(refs, r => r.EndsWith("FolderArchiver.Runtime.csproj"));
             Assert.DoesNotContain(refs, r => r.Contains("Gui") || r.Contains("Cli"));
         }
+        Assert.Contains(Refs("Gui/FolderArchiver.Gui.csproj"), r => r.EndsWith("FolderArchiver.Presentation.csproj"));
+        Assert.DoesNotContain(Refs("Cli/FolderArchiver.Cli.csproj"), r => r.EndsWith("FolderArchiver.Presentation.csproj"));
         Assert.Contains(Packages("Cli/FolderArchiver.Cli.csproj"), p => p == "System.CommandLine");
+    }
+
+    [Fact]
+    public void Presentation_DependsOnlyOnCore()
+    {
+        var refs = Refs("Presentation/FolderArchiver.Presentation.csproj");
+        Assert.Single(refs);
+        Assert.EndsWith("FolderArchiver.Core.csproj", refs[0]);
+        Assert.Empty(Packages("Presentation/FolderArchiver.Presentation.csproj"));
     }
 
     [Fact]
@@ -110,5 +121,34 @@ public class ArchitectureTests
         Assert.False(File.Exists(Path.Combine(Root(), "Core", "Config", "AppLog.cs")));
         Assert.False(File.Exists(Path.Combine(Root(), "Core", "Scheduler", "Bench.cs")));
         Assert.False(File.Exists(Path.Combine(Root(), "Core", "Scheduler", "Bench.Probe.cs")));
+    }
+
+    [Fact]
+    public void Core_Source_UsesExecutorAndReporterPorts()
+    {
+        var pat = new Regex(@"\bnew\s+Thread\s*\(|\bTask\.Run\s*\(|\bThread\.Sleep\s*\(|\bIProgress<JobState>|\bAppLog\.");
+        var bad = CoreSources().Where(f => File.ReadLines(f).Any(l => pat.IsMatch(l)))
+            .Select(f => Path.GetRelativePath(Root(), f)).ToArray();
+        Assert.Empty(bad);
+    }
+
+    [Fact]
+    public void RuntimeAppLog_HasNoStaticUiHooks()
+    {
+        var appLog = File.ReadAllText(Path.Combine(Root(), "Runtime", "AppLog.cs"));
+        Assert.DoesNotContain("EchoUiToConsole", appLog);
+        Assert.DoesNotContain("public static Action<string>", appLog);
+        Assert.DoesNotContain("public static void UiLine", appLog);
+        foreach (var dir in new[] { "Core", "Gui", "Cli", "Storage", "Presentation" })
+        {
+            var files = Directory.EnumerateFiles(Path.Combine(Root(), dir), "*.cs", SearchOption.AllDirectories)
+                .Where(f => { var n = f.Replace('\\', '/'); return !n.Contains("/obj/") && !n.Contains("/bin/") && !n.Contains("/publish/"); });
+            foreach (var f in files)
+            {
+                var text = File.ReadAllText(f);
+                Assert.DoesNotContain("AppLog.Ui", text);
+                Assert.DoesNotContain("AppLog.EchoUiToConsole", text);
+            }
+        }
     }
 }

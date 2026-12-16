@@ -24,17 +24,17 @@ public interface IObjectStore : IDisposable
     string LocationPrefix { get; }
     /// 未显式给分片大小时使用的配置值（MiB）
     int DefaultPartMb { get; }
-    /// 把用户输入（含粘贴的公开链接 / s3:// 链接）收敛成逻辑 key（不含 prefix）
-    string ResolveKey(string input);
-    /// 逻辑 key → 带 prefix 的真实对象 key
-    string ObjectKey(string key);
-    (Stream stream, long Length) OpenRead(string key);
-    IUploadSink OpenWrite(string key, int partMb = 0, int bufferSize = 8 << 20);
+    /// 把用户输入（含粘贴的公开链接 / s3:// 链接）收敛成强类型逻辑 key
+    ObjectKey ResolveKey(string input);
+    /// 逻辑 key → 带 prefix 的真实对象 key（展示/诊断用）
+    string FullKey(ObjectKey key);
+    (Stream stream, long Length) OpenRead(ObjectKey key);
+    IUploadSink OpenWrite(ObjectKey key, int partMb = 0, int bufferSize = 8 << 20);
     /// 本地文件断点续传分片上传（AWSSDK 路径）；返回上传字节数与分片数
-    (long Bytes, int Parts) UploadMultipart(string localPath, string key, int partMb, int threads, Action<long, int>? progress, CancellationToken ct);
-    bool Exists(string key);
-    void Delete(string key);
-    List<string> VolumeKeys(string key, int max = 100000);
-    ObjectHead Head(string key);
-    void SetMeta(string key);
+    (long Bytes, int Parts) UploadMultipart(string localPath, ObjectKey key, int partMb, int threads, Action<long, int>? progress, CancellationToken ct);
+    bool Exists(ObjectKey key);
+    void Delete(ObjectKey key);
+    List<ObjectKey> VolumeKeys(ObjectKey key, int max = 100000);
+    ObjectHead Head(ObjectKey key);
+    void SetMeta(ObjectKey key);
 }

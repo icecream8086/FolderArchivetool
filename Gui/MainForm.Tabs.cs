@@ -21,19 +21,21 @@ public sealed partial class MainForm
         Row(t, 1, lblDest = Lbl(), txtDest, btnDest);
 
         cmbLevel = new PickerBox { Width = 220 };
-        cmbLevel.SetItems(LevelTexts(), 2);
+        cmbLevel.SetItems(UiOptions.LevelTexts(), 2);
         numThreads = new NumberBox { Width = 70, Minimum = 0, Maximum = 64 };
+        cmbLevel.SelectedIndexChanged += (s2, e2) => UpdateZstdHint();
+        numThreads.ValueChanged += (s2, e2) => UpdateZstdHint();
         lblThreads = new Label { AutoSize = true, Padding = new Padding(14, 6, 4, 0) };
         lblPack = new Label { AutoSize = true, Padding = new Padding(14, 6, 4, 0) };
         cmbPack = new PickerBox { Width = 120 };
         // 有可用的机器基准时，默认把调度方式放到「自动」——否则基准测了也用不上
         // （用户手动改过就记 pack_user，之后不再覆盖）
         if (Bench.Usable() && !ui.PackUser) ui.Pack = "auto";
-        cmbPack.SetItems(PackTexts(), PackIndex(ui.Pack));
+        cmbPack.SetItems(UiOptions.PackTexts(), UiOptions.PackIndex(ui.Pack));
         cmbPack.SelectedIndexChanged += (s2, e2) =>
         {
             if (packSync) return;                       // 程序同步来的，不回写、不再反弹
-            ui.Pack = PackValue(cmbPack.SelectedIndex);
+            ui.Pack = UiOptions.PackValue(cmbPack.SelectedIndex);
             Settings.Patch("ui", "pack", "\"" + ui.Pack + "\"");
             Settings.Patch("ui", "pack_user", "true");   // 用户明确选过，启动时不再被基准覆盖
             if (cmbPackUp != null && cmbPackUp.SelectedIndex != cmbPack.SelectedIndex)
@@ -69,7 +71,6 @@ public sealed partial class MainForm
         btnBench = new Button { AutoSize = true, Padding = new Padding(6, 0, 0, 0) };
         btnBench.Text = I18n.T("bench.btn");
         tipBench = new ToolTip();
-        tipBench = new ToolTip();
         tipBench.SetToolTip(btnBench, I18n.T("bench.tip"));
         btnBench.Click += (s, e) => RunBench();
         lvl2.Controls.Add(btnBench);
@@ -86,7 +87,7 @@ public sealed partial class MainForm
         verifyRow.Controls.Add(chkManifest);
         verifyRow.Controls.Add(cmbMfFmt);
         chkManifest.CheckedChanged += (s, e) => { if (cmbMfFmt != null) cmbMfFmt.Enabled = chkManifest.Checked; };
-        cmbMfFmt.SelectedIndexChanged += (s, e) => { ui.ManifestFormat = MfValue(cmbMfFmt.SelectedIndex); Settings.Patch("ui", "manifest_format", "\"" + ui.ManifestFormat + "\""); };
+        cmbMfFmt.SelectedIndexChanged += (s, e) => { ui.ManifestFormat = UiOptions.MfValue(cmbMfFmt.SelectedIndex); Settings.Patch("ui", "manifest_format", "\"" + ui.ManifestFormat + "\""); };
         lblHintVol = new Label { AutoSize = false, Width = 0, Visible = false };
         t.Controls.Add(verifyRow, 1, 5);
 
@@ -117,10 +118,10 @@ public sealed partial class MainForm
         chkVerifyX = new CheckBox { AutoSize = true, Padding = new Padding(14, 0, 0, 0) };
         lblExtract = new Label { AutoSize = true, Padding = new Padding(14, 6, 4, 0) };
         cmbExtract = new PickerBox { Width = 120 };
-        cmbExtract.SetItems(ExtractTexts(), ExtractIndex(ui.Extract));
+        cmbExtract.SetItems(UiOptions.ExtractTexts(), UiOptions.ExtractIndex(ui.Extract));
         cmbExtract.SelectedIndexChanged += (s2, e2) =>
         {
-            ui.Extract = ExtractValue(cmbExtract.SelectedIndex);
+            ui.Extract = UiOptions.ExtractValue(cmbExtract.SelectedIndex);
             Settings.Patch("ui", "extract", "\"" + ui.Extract + "\"");
             ApplyUiRules();
         };
@@ -222,11 +223,11 @@ public sealed partial class MainForm
         mpRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         lblPackUp = new Label { AutoSize = false, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
         cmbPackUp = new PickerBox { Dock = DockStyle.Fill };
-        cmbPackUp.SetItems(PackTexts(), PackIndex(ui.Pack));
+        cmbPackUp.SetItems(UiOptions.PackTexts(), UiOptions.PackIndex(ui.Pack));
         cmbPackUp.SelectedIndexChanged += (s2, e2) =>
         {
             if (packSync) return;
-            ui.Pack = PackValue(cmbPackUp.SelectedIndex);
+            ui.Pack = UiOptions.PackValue(cmbPackUp.SelectedIndex);
             Settings.Patch("ui", "pack", "\"" + ui.Pack + "\"");
             Settings.Patch("ui", "pack_user", "true");
             if (cmbPack != null && cmbPack.SelectedIndex != cmbPackUp.SelectedIndex)
@@ -247,7 +248,7 @@ public sealed partial class MainForm
         numVolUp.ValueChanged += (s2, e2) => ApplyUiRules();
         // 注意：不要在 cmbPackUp 上再挂 ApplyUiRules —— 规则里会程序化改它的索引，
         // 挂上就变成「规则 → 改控件 → 再次进规则」的自我重入（曾把 packSync 卡在 true，选中被吞）
-        cmbMfFmtUp.SelectedIndexChanged += (s2, e2) => { ui.ManifestFormat = MfValue(cmbMfFmtUp.SelectedIndex); Settings.Patch("ui", "manifest_format", "\"" + ui.ManifestFormat + "\""); };
+        cmbMfFmtUp.SelectedIndexChanged += (s2, e2) => { ui.ManifestFormat = UiOptions.MfValue(cmbMfFmtUp.SelectedIndex); Settings.Patch("ui", "manifest_format", "\"" + ui.ManifestFormat + "\""); };
         t.Controls.Add(mpRow, 1, 5);
 
         lblHintBackup = Hint();

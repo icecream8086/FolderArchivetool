@@ -28,8 +28,9 @@ try
     var runtime = new EngineRuntime
     {
         Tools = new ProcessToolRunner(),
-        Reporter = new AppLogReporter(),
+        Reporter = new AppLogReporter { EchoUiToConsole = true },
         Benchmark = new BenchService(),
+        Executor = new ThreadJobExecutor(),
         CacheRoot = Settings.CacheRoot(),
         Clock = TimeProvider.System,
     };

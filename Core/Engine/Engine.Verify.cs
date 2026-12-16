@@ -8,16 +8,15 @@ namespace FolderArchiver;
 public static partial class Engine
 {
     /// 校验：单文件用 zstd -t；分卷则把各卷拼成一条流喂 zstd -dc（帧校验 + 退出码）
-    public static bool Verify(IToolRunner tools, string archive, IReadOnlyList<string> volumes = null)
+    public static bool Verify(EngineRuntime runtime, string archive, IReadOnlyList<string> volumes = null)
     {
         if (volumes != null && volumes.Count > 0)
         {
-            using var p = tools.Start(new ToolLaunch("zstd.exe", null, new[] { "-dc", "-q" }, null, true, true, true));
-            var drain = new Thread(() =>
+            using var p = runtime.Tools.Start(new ToolLaunch("zstd.exe", null, new[] { "-dc", "-q" }, null, true, true, true));
+            var drain = runtime.Executor.StartThread(() =>
             {
                 try { var buf = new byte[1 << 16]; while (p.StandardOutput.Read(buf, 0, buf.Length) > 0) { } } catch { }
-            }) { IsBackground = true };
-            drain.Start();
+            }, "fa-verify-drain");
             try
             {
                 using var src = new ConcatStream(volumes);
@@ -33,7 +32,7 @@ public static partial class Engine
             return p.ExitCode == 0;
         }
 
-        using var p2 = tools.Start(new ToolLaunch("zstd.exe", null, new[] { "--no-progress", "-t", archive }, null, true, true, false));
+        using var p2 = runtime.Tools.Start(new ToolLaunch("zstd.exe", null, new[] { "--no-progress", "-t", archive }, null, true, true, false));
         p2.StandardOutput.CopyTo(Stream.Null);
         p2.StandardError.ReadToEnd();
         p2.WaitForExit();

@@ -8,7 +8,7 @@ namespace FolderArchiver;
 public static partial class Engine
 {
     /// 完工判定与收尾：从原来 96 行的 lambda 提出来的具名方法（好读、好测、好改）
-    static Func<JobResult> MakeArchiveComplete(Job job, ArchiveCtx ctx, IObjectStore? s3, string? key, int partMb, int upThreads)
+    static Func<JobResult> MakeArchiveComplete(Job job, ArchiveCtx ctx, IObjectStore? s3, int partMb, int upThreads)
     {
         return () =>
         {

@@ -75,7 +75,6 @@ public static class Cli
             if (bad != null) { Console.WriteLine(bad); return 2; }
         }
 
-        AppLog.EchoUiToConsole = true;      // 算法状态在命令行也看得见
         // CLI 也要按 toml 的语言设置走
         try { I18n.SetLanguage(Settings.LoadUi().Language); } catch { }
 
@@ -150,7 +149,7 @@ public static class Cli
                     {
                         if (!flags.Contains("verify")) return 0;
                         var res = job.Result!;
-                        bool t = Engine.Verify(runtime.Tools, res.Volumes.Count > 0 ? res.Volumes[0] : res.Final, res.Volumes);
+                        bool t = Engine.Verify(runtime, res.Volumes.Count > 0 ? res.Volumes[0] : res.Final, res.Volumes);
                         Console.WriteLine(I18n.T("cli.verify", t ? "OK" : "FAIL"));
                         return t ? 0 : 2;
                     });
@@ -227,8 +226,10 @@ public static class Cli
                       var cfgH = Settings.Load(Get("profile"));
                       var keyH = Get("key");
                       if (string.IsNullOrWhiteSpace(keyH)) { Console.WriteLine(I18n.T("cli.needKey")); return 2; }
-                      var (ct, cd, len) = createStore(cfgH).Head(keyH);
-                      Console.WriteLine(I18n.T("cli.headLine", keyH, ct, cd, Fmt.Human(len)));
+                      var s3h = createStore(cfgH);
+                      var kh = s3h.ResolveKey(keyH);
+                      var (ct, cd, len) = s3h.Head(kh);
+                      Console.WriteLine(I18n.T("cli.headLine", kh.Value, ct, cd, Fmt.Human(len)));
                       return 0;
                   }
                   case "fixmeta":
@@ -237,12 +238,13 @@ public static class Cli
                       var keyF = Get("key");
                       if (string.IsNullOrWhiteSpace(keyF)) { Console.WriteLine(I18n.T("cli.needKey")); return 2; }
                       var s3f = createStore(cfgF);
-                      var vols = s3f.VolumeKeys(keyF);
-                      var targets = vols.Count > 0 ? vols : new List<string> { keyF };
+                      var keyFObj = s3f.ResolveKey(keyF);
+                      var vols = s3f.VolumeKeys(keyFObj);
+                      var targets = vols.Count > 0 ? vols : new List<ObjectKey> { keyFObj };
                       foreach (var t in targets)
                       {
                           s3f.SetMeta(t);
-                          Console.WriteLine(I18n.T("cli.metaFixed", t, UploadMeta.ContentType(t)));
+                          Console.WriteLine(I18n.T("cli.metaFixed", t.Value, UploadMeta.ContentType(t.Value)));
                       }
                       return 0;
                   }
@@ -250,11 +252,12 @@ public static class Cli
                 {
                     var cfg = Settings.Load(Get("profile"));
                     var s3 = createStore(cfg);
-                    var (stream, len) = s3.OpenRead(Get("key"));
+                    var keyObj = s3.ResolveKey(Get("key"));
+                    var (stream, len) = s3.OpenRead(keyObj);
                     var outFile = Get("out");
                     using (var fs = File.Create(outFile)) stream.CopyTo(fs);
                     stream.Dispose();
-                    Console.WriteLine($"GET {Get("key")} → {outFile}  {new FileInfo(outFile).Length} B (stat {len})");
+                    Console.WriteLine($"GET {keyObj.Value} → {outFile}  {new FileInfo(outFile).Length} B (stat {len})");
                     return 0;
                 }
                 case "s3mp":
@@ -268,9 +271,10 @@ public static class Cli
                     Console.WriteLine(I18n.T("cli.parts", partMb, up, new FileInfo(file).Length / 1048576.0));
                     using var up2 = createStore(cfg);
                     var sw = System.Diagnostics.Stopwatch.StartNew();
-                    var (bytes, parts) = up2.UploadMultipart(file, Get("key"), partMb, up, (b, n) =>
+                    var keyUp = up2.ResolveKey(Get("key"));
+                    var (bytes, parts) = up2.UploadMultipart(file, keyUp, partMb, up, (b, n) =>
                         Console.WriteLine(I18n.T("cli.uploaded", b / 1048576.0, n)), CancellationToken.None);
-                    Console.WriteLine(I18n.T("cli.s3done", cfg.Bucket, up2.ObjectKey(Get("key")), bytes / 1048576.0, parts, sw.Elapsed.TotalSeconds));
+                    Console.WriteLine(I18n.T("cli.s3done", cfg.Bucket, up2.FullKey(keyUp), bytes / 1048576.0, parts, sw.Elapsed.TotalSeconds));
                     return 0;
                 }
                 case "s3test":
@@ -278,7 +282,7 @@ public static class Cli
                     var cfg = Settings.Load(Get("profile"));
                     Console.WriteLine(I18n.T("cli.storage", cfg.Describe()));
                     var s3 = createStore(cfg);
-                    string key = Get("key", "test/hello.txt");
+                    ObjectKey key = s3.ResolveKey(Get("key", "test/hello.txt"));
                     try
                     {
                         var body = System.Text.Encoding.UTF8.GetBytes("hello " + DateTime.Now.Ticks);

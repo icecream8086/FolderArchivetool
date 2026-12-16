@@ -15,7 +15,8 @@ public static partial class Engine
         public double EstSec;                                  // 预计 tar 时长（用于对照实际）
         public int Level, Threads, VolumeMb, ShardCount;
         public string SrcFull = "", Parent = "", Leaf = "", Stamp = "";
-        public string FileName = "", Key = "", PendingPart = "", PendingFinal = "";
+        public string FileName = "", PendingPart = "", PendingFinal = "";
+        public ObjectKey Key;
         public string TarWorkDir = "";
         public List<string> IgnoredRoots = new();               // .gitignore 过滤：最外层被忽略路径（tar --exclude）
         public Func<string, bool, bool>? Ignore;                  // .gitignore 过滤谓词（纯函数，幂等）
@@ -26,7 +27,7 @@ public static partial class Engine
     }
 
     // ---------------- 归档（编排） ----------------
-    public static Job StartArchive(ArchiveRequest r, IProgress<JobState>? progress = null)
+    public static Job StartArchive(ArchiveRequest r)
     {
         var ctx = new ArchiveCtx { ToS3 = r.Storage != null, VolumeMb = Math.Max(0, r.VolumeMb), Threads = r.Threads };
         ctx.ToMp = ctx.ToS3 && r.Multipart;
@@ -40,7 +41,7 @@ public static partial class Engine
 
         if (PrepareSink(job, ctx, r.Storage, r.DestDir, r.Key, r.OutFileName))
         {
-            HookupResume(job, ctx, r.Storage!, r.PartMb, r.UpThreads, progress);   // 可续传：直接接上传
+            HookupResume(job, ctx, r.Storage!, r.PartMb, r.UpThreads);   // 可续传：直接接上传
             return job;
         }
 
@@ -48,8 +49,8 @@ public static partial class Engine
         OpenPartStream(job, ctx, r.Storage);
         RunPacker(job, ctx, r.Storage, r.PartMb, r.IncludeTopDir);
 
-        job.Complete = MakeArchiveComplete(job, ctx, r.Storage, r.Key, r.PartMb, r.UpThreads);
-        AttachMonitor(job, ctx.ToS3, ctx.Staged, ctx.PendingPart, ctx.PendingFinal, progress);
+        job.Complete = MakeArchiveComplete(job, ctx, r.Storage, r.PartMb, r.UpThreads);
+        AttachMonitor(job, ctx.ToS3, ctx.Staged, ctx.PendingPart, ctx.PendingFinal);
         return job;
     }
 
@@ -57,7 +58,7 @@ public static partial class Engine
     static void PlanArchive(Job job, ArchiveCtx ctx, string src, int level, int threads, string? gitIgnorePath,
                             string? pack, int shards, int volumeMb)
     {
-        ctx.SrcFull = Path.GetFullPath(src).TrimEnd('\\');
+        ctx.SrcFull = PathRules.NormalizeDir(src);
         ctx.Parent = Path.GetDirectoryName(ctx.SrcFull) ?? "";
         ctx.Leaf = Path.GetFileName(ctx.SrcFull) ?? "";
         if (string.IsNullOrEmpty(ctx.Parent) || string.IsNullOrEmpty(ctx.Leaf))
@@ -177,12 +178,12 @@ public static partial class Engine
         {
             // key 一律是「逻辑 key」（不带 prefix）：前缀只由 S3Config.ObjectKey() 决定，
             // 两个 SDK 各自拼前缀曾导致 archives/archives/ 分裂
-            ctx.Key = string.IsNullOrEmpty(key) ? ctx.FileName : s3!.ResolveKey(key);
-            ctx.PendingFinal = s3!.LocationPrefix + s3.ObjectKey(ctx.Key);
+            ctx.Key = string.IsNullOrEmpty(key) ? ObjectKey.Parse(ctx.FileName) : s3!.ResolveKey(key);
+            ctx.PendingFinal = s3!.LocationPrefix + s3.FullKey(ctx.Key);
             if (!ctx.ToMp && ctx.VolumeMb == 0) return false;      // 纯流式：没有本地暂存
 
             // 分片 / 分卷必须落本地：分片要按片续传，分卷要知道每卷边界（压缩流无法回放）
-            var safe = new string(ctx.Key.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c).ToArray()).Replace('/', '_');
+            var safe = new string(ctx.Key.Value.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c).ToArray()).Replace('/', '_');
             job.MpDir = Path.Combine(job.Runtime.CacheRoot, "fa-up", safe);
             Directory.CreateDirectory(job.MpDir);
 
@@ -234,7 +235,7 @@ public static partial class Engine
 
         if (string.IsNullOrEmpty(destDir)) throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.pickDest")));
         Directory.CreateDirectory(destDir);
-        var destFull = Path.GetFullPath(destDir).TrimEnd('\\');
+        var destFull = PathRules.NormalizeDir(destDir);
         ctx.PendingFinal = Path.Combine(destFull, ctx.FileName);
         ctx.Staged = destFull.StartsWith(ctx.SrcFull + "\\", StringComparison.OrdinalIgnoreCase);
         ctx.PendingPart = ctx.Staged
@@ -245,13 +246,13 @@ public static partial class Engine
     }
 
     /// 可续传：挂上传收尾与监控，不重新打包
-    static void HookupResume(Job job, ArchiveCtx ctx, IObjectStore s3, int partMb, int upThreads, IProgress<JobState>? progress)
+    static void HookupResume(Job job, ArchiveCtx ctx, IObjectStore s3, int partMb, int upThreads)
     {
         job.St.TotalBytes = job.ResumeVolumes != null
             ? job.ResumeVolumes.Sum(f => new FileInfo(f).Length)
             : new FileInfo(ctx.PendingPart).Length;
         job.Complete = MakeMpComplete(job, s3, ctx.Key, partMb, upThreads, ctx.PendingPart, ctx.PendingFinal, ctx.ToMp);
-        AttachMonitor(job, true, false, ctx.PendingPart, ctx.PendingFinal, progress);
+        AttachMonitor(job, true, false, ctx.PendingPart, ctx.PendingFinal);
     }
 
     /// 阶段四：tar 参数（单流用；流水只取 --exclude 那几条，来自 .gitignore 过滤出的最外层被忽略路径）
@@ -309,8 +310,8 @@ public static partial class Engine
         job.Stream.Zstd = StartZstd(job, ctx.ZstdArgs, null, true, true, true);
         job.Stream.Tar = StartTar(job, ctx.TarArgs, ctx.TarWorkDir, true, true);
         job.Stream.P1 = Copy(job, job.Stream.Tar.StandardOutput, job.Stream.Zstd.StandardInput, true, JobErrorKind.Pipe);
-        job.Stream.L1 = Lines(job.Stream.Tar.StandardError, job.St, job.Warn);
-        job.Stream.L2 = Lines(job.Stream.Zstd.StandardError, job.St, job.Warn);
+        job.Stream.L1 = Lines(job, job.Stream.Tar.StandardError, "tar-stderr");
+        job.Stream.L2 = Lines(job, job.Stream.Zstd.StandardError, "zstd-stderr");
 
         if (ctx.ToMp || ctx.VolumeMb > 0)
         {
@@ -319,7 +320,7 @@ public static partial class Engine
         else if (ctx.ToS3)
         {
             var zout = job.Stream.Zstd.StandardOutput;
-            job.Stream.Upload = Task.Run(() =>
+            job.Stream.Upload = job.Runtime.Executor.Run(() =>
             {
                 // OpenDAL 写流内部走 multipart；成功要 Complete，失败要 Abort，否则留下未完成分片（按 GB 计费）
                 var sink = s3!.OpenWrite(ctx.Key, partMb > 0 ? partMb : s3.DefaultPartMb);

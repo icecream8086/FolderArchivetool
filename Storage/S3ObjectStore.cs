@@ -25,46 +25,46 @@ public sealed class S3ObjectStore : IObjectStore
 
     public string LocationPrefix => "s3://" + Config.Bucket + "/";
     public int DefaultPartMb => Config.PartSizeMb;
-    public string ResolveKey(string input) => Config.ResolveKey(input);
-    public string ObjectKey(string key) => Config.ObjectKey(key);
+    public ObjectKey ResolveKey(string input) => ObjectKey.Parse(Config.ResolveKey(input));
+    public string FullKey(ObjectKey key) => Config.ObjectKey(key.Value);
 
     /// 元数据必须在这里给：不设 Content-Type 的对象会被浏览器当文本打开
-    public IUploadSink OpenWrite(string key, int partMb = 0, int bufferSize = 8 << 20)
+    public IUploadSink OpenWrite(ObjectKey key, int partMb = 0, int bufferSize = 8 << 20)
     {
         var wo = partMb > 0
             ? new WriteOptions
             {
-                ContentType = UploadMeta.ContentType(key),
-                ContentDisposition = UploadMeta.ContentDisposition(key),
+                ContentType = UploadMeta.ContentType(key.Value),
+                ContentDisposition = UploadMeta.ContentDisposition(key.Value),
                 Chunk = S3PartSize.Bytes(partMb),
             }
             : new WriteOptions
             {
-                ContentType = UploadMeta.ContentType(key),
-                ContentDisposition = UploadMeta.ContentDisposition(key),
+                ContentType = UploadMeta.ContentType(key.Value),
+                ContentDisposition = UploadMeta.ContentDisposition(key.Value),
             };
-        return new OpenDalUploadSink(op.OpenWriteStream(Config.ObjectKey(key), wo, bufferSize));
+        return new OpenDalUploadSink(op.OpenWriteStream(Config.ObjectKey(key.Value), wo, bufferSize));
     }
 
     /// 读对象元数据（诊断用：确认 Content-Type / Content-Disposition 是否真的写进去了）
-    public ObjectHead Head(string key)
+    public ObjectHead Head(ObjectKey key)
     {
         var cfg = Config;
         using var client = new AmazonS3Client(new BasicAWSCredentials(cfg.AccessKey, cfg.SecretKey), cfg.AwsClientConfig());
         var m = client.GetObjectMetadataAsync(new GetObjectMetadataRequest
         {
             BucketName = cfg.Bucket,
-            Key = Config.ObjectKey(key),
+            Key = Config.ObjectKey(key.Value),
         }).GetAwaiter().GetResult();
         return new ObjectHead(m.Headers.ContentType ?? "", m.Headers.ContentDisposition ?? "", m.ContentLength);
     }
 
     /// 修补已有对象的元数据（服务端 CopyObject + REPLACE，不重传数据）。
     /// 用途：本修复之前上传的对象没有 Content-Type，公开链接会被浏览器当文本打开。
-    public void SetMeta(string key)
+    public void SetMeta(ObjectKey key)
     {
         var cfg = Config;
-        var k = Config.ObjectKey(key);
+        var k = Config.ObjectKey(key.Value);
         using var client = new AmazonS3Client(new BasicAWSCredentials(cfg.AccessKey, cfg.SecretKey), cfg.AwsClientConfig());
         var req = new CopyObjectRequest
         {
@@ -73,20 +73,20 @@ public sealed class S3ObjectStore : IObjectStore
             DestinationBucket = cfg.Bucket,
             DestinationKey = k,
             MetadataDirective = S3MetadataDirective.REPLACE,
-            ContentType = UploadMeta.ContentType(key),
+            ContentType = UploadMeta.ContentType(key.Value),
         };
-        req.Headers.ContentDisposition = UploadMeta.ContentDisposition(key);
+        req.Headers.ContentDisposition = UploadMeta.ContentDisposition(key.Value);
         client.CopyObjectAsync(req).GetAwaiter().GetResult();
     }
 
-    public (Stream stream, long Length) OpenRead(string key)
+    public (Stream stream, long Length) OpenRead(ObjectKey key)
     {
-        var k = Config.ObjectKey(key);
+        var k = Config.ObjectKey(key.Value);
         long len;
         try { len = (long)op.Stat(k, new StatOptions()).ContentLength; }
         catch (Exception ex) when (IsNotFound(ex))
         {
-            throw new JobException(new JobError(JobErrorKind.Storage, I18n.T("e.objectNotFound", Config.ResolveKey(key))), ex);
+            throw new JobException(new JobError(JobErrorKind.Storage, I18n.T("e.objectNotFound", key.Value)), ex);
         }
         catch (Exception ex)
         {
@@ -103,34 +103,34 @@ public sealed class S3ObjectStore : IObjectStore
             || m.Contains("status: 404", StringComparison.OrdinalIgnoreCase);
     }
 
-    public bool Exists(string key)
+    public bool Exists(ObjectKey key)
     {
-        try { return op.Exists(Config.ObjectKey(key)); }
+        try { return op.Exists(Config.ObjectKey(key.Value)); }
         catch (Exception ex) when (IsNotFound(ex)) { return false; }
         catch (Exception ex) { throw new JobException(new JobError(JobErrorKind.Storage, ex.Message), ex); }
     }
 
-    public void Delete(string key) => op.Delete(Config.ObjectKey(key), new DeleteOptions());
+    public void Delete(ObjectKey key) => op.Delete(Config.ObjectKey(key.Value), new DeleteOptions());
 
     /// 分卷探测：key 本身不存在，就按 key.001/.002/… 探测（HEAD 便宜，不列举）
-    public List<string> VolumeKeys(string key, int max = 100000)
+    public List<ObjectKey> VolumeKeys(ObjectKey key, int max = 100000)
     {
-        var list = new List<string>();
-        if (!Exists(key + ".001")) return list;
+        var list = new List<ObjectKey>();
+        if (!Exists(key.Append(".001"))) return list;
         for (int i = 1; i <= max; i++)
         {
-            var k = key + "." + i.ToString("000");
+            var k = key.Append("." + i.ToString("000"));
             if (!Exists(k)) break;
             list.Add(k);
         }
         return list;
     }
 
-    public (long Bytes, int Parts) UploadMultipart(string localPath, string key, int partMb, int threads,
+    public (long Bytes, int Parts) UploadMultipart(string localPath, ObjectKey key, int partMb, int threads,
         Action<long, int>? progress, CancellationToken ct)
     {
         using var up = new MultipartUploader(Config);
-        return up.Upload(localPath, key, partMb, threads, progress, ct);
+        return up.Upload(localPath, key.Value, partMb, threads, progress, ct);
     }
 
     public void Dispose()

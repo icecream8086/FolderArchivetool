@@ -11,14 +11,14 @@ namespace FolderArchiver;
 public static partial class Engine
 {
     // ---------------- 解包 ----------------
-    public static Job StartExtract(ExtractRequest r, IProgress<JobState>? progress = null)
+    public static Job StartExtract(ExtractRequest r)
     {
         var archivePath = r.ArchivePath;
         var outDir = r.OutDir;
         var subdir = r.Subdir;
         var stripTop = r.StripTop;
         var s3 = r.Storage;
-        var key = r.Key;
+        ObjectKey key = default;
         var extractMode = r.ExtractMode;
         bool fromS3 = s3 != null;
         var job = new Job { Kind = fromS3 ? "extractS3" : "extract", Runtime = r.Runtime };
@@ -27,15 +27,14 @@ public static partial class Engine
         job.St.LastTick = job.St.StartTimestamp;
         if (string.IsNullOrEmpty(outDir)) throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.pickOutDir")));
         Directory.CreateDirectory(outDir);
-        var outFull = Path.GetFullPath(outDir).TrimEnd('\\');
+        var outFull = PathRules.NormalizeDir(outDir);
 
         string baseName;
         if (fromS3)
         {
-            if (string.IsNullOrEmpty(key)) throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.needKey")));
-            key = s3!.ResolveKey(key);
-            if (string.IsNullOrEmpty(key)) throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.needKey")));
-            baseName = Path.GetFileName(key.TrimEnd('/'));
+            if (string.IsNullOrEmpty(r.Key)) throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.needKey")));
+            key = s3!.ResolveKey(r.Key);
+            baseName = Path.GetFileName(key.Value.TrimEnd('/'));
         }
         else
         {
@@ -46,16 +45,17 @@ public static partial class Engine
         if (baseName.EndsWith(".tar.zst", StringComparison.OrdinalIgnoreCase)) baseName = baseName[..^8];
         else if (baseName.EndsWith(".zst", StringComparison.OrdinalIgnoreCase)) baseName = baseName[..^4];
 
+        if (subdir) baseName = PathRules.SafeExtractBaseName(baseName);
         string target = subdir ? Path.Combine(outFull, baseName) : outFull;
         job.Final = target;
-        job.DisplaySource = fromS3 ? s3!.LocationPrefix + (key ?? "")
+        job.DisplaySource = fromS3 ? s3!.LocationPrefix + key.Value
                                     : Path.GetFullPath(archivePath ?? "");
 
         Stream source;
         if (fromS3)
         {
             // 分卷：key 本身不在，就按 key.001/.002/… 探测（HEAD 便宜，不列举）
-            var keys = string.IsNullOrEmpty(key) ? new List<string>() : s3.VolumeKeys(key.TrimStart('/'));
+            var keys = s3.VolumeKeys(key);
             if (keys.Count > 0)
             {
                 long total = 0;
@@ -68,7 +68,7 @@ public static partial class Engine
                 source = new ConcatStream(keys.Select(k => (Func<Stream>)(() => s3.OpenRead(k).stream)).ToList());
                 job.Stream.S3Stream = source;
                 job.St.TotalBytes = total;
-                job.DisplaySource = string.Join(" + ", keys) + I18n.T("e.volumeSuffix", keys.Count);
+                job.DisplaySource = string.Join(" + ", keys.Select(x => x.Value)) + I18n.T("e.volumeSuffix", keys.Count);
             }
             else
             {
@@ -109,7 +109,7 @@ public static partial class Engine
                 job.Seg.Tars.Add(t);
 
                 var off = seg.Offset; var len = seg.Length;
-                var pumpIn = new Thread(() =>
+                var pumpIn = job.Runtime.Executor.StartThread(() =>
                 {
                     void Fail(JobErrorKind kind, Exception ex)
                     {
@@ -139,14 +139,13 @@ public static partial class Engine
                     {
                         Fail(JobErrorKind.InputIo, ex);
                     }
-                }) { IsBackground = true };
-                pumpIn.Start();
+                }, "fa-extract-pump");
                 job.Seg.Threads.Add(pumpIn);
 
                 var pumpMid = Copy(job, z.StandardOutput, new TailEofStream(t.StandardInput), true, JobErrorKind.Pipe);
                 job.Seg.Threads.Add(pumpMid);
-                job.Seg.Threads.Add(Lines(t.StandardError, job.St, job.Warn));
-                job.Seg.Threads.Add(Lines(z.StandardError, job.St, job.Warn));
+                job.Seg.Threads.Add(Lines(job, t.StandardError, "seg-tar-stderr"));
+                job.Seg.Threads.Add(Lines(job, z.StandardError, "seg-zstd-stderr"));
             }
 
             job.Complete = () =>
@@ -164,7 +163,7 @@ public static partial class Engine
                 else res.Ok = true;
                 return res;
             };
-            AttachMonitor(job, false, false, null, target, progress);
+            AttachMonitor(job, false, false, null, target);
             return job;
         }
         job.Stream.Tar = StartTar(job, tarArgs, null, false, true, true);
@@ -172,8 +171,8 @@ public static partial class Engine
 
         job.Stream.P1 = Copy(job, source, job.Stream.Zstd.StandardInput, true, fromS3 ? JobErrorKind.Storage : JobErrorKind.InputIo);
         job.Stream.P2 = Copy(job, job.Stream.Zstd.StandardOutput, job.Stream.Tar.StandardInput, false, JobErrorKind.Pipe);
-        job.Stream.L1 = Lines(job.Stream.Tar.StandardError, job.St, job.Warn);
-        job.Stream.L2 = Lines(job.Stream.Zstd.StandardError, job.St, job.Warn);
+        job.Stream.L1 = Lines(job, job.Stream.Tar.StandardError, "tar-stderr");
+        job.Stream.L2 = Lines(job, job.Stream.Zstd.StandardError, "zstd-stderr");
 
         job.Complete = () =>
         {

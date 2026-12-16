@@ -92,4 +92,27 @@ public class PathRuleTests
         Assert.Equal(data, bytes.Take(data.Length).ToArray());
         Assert.True(bytes.Skip(data.Length).All(b => b == 0));
     }
+
+    [Fact]
+    public void NormalizeDir_KeepsDriveRoot_ButTrimsNormalTrailingSeparator()
+    {
+        var root = Path.GetPathRoot(Path.GetFullPath("."))!;
+        Assert.Equal(root, PathRules.NormalizeDir(root));
+        var dir = Path.Combine(root, "fa-norm-test");
+        Assert.Equal(dir.TrimEnd('\\', '/'), PathRules.NormalizeDir(dir + Path.DirectorySeparatorChar));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(".")]
+    [InlineData("..")]
+    [InlineData("a\\b")]
+    [InlineData("a/b")]
+    [InlineData("bad:name")]
+    public void SafeExtractBaseName_RejectsNonSingleSegment(string bad)
+        => Assert.Throws<JobException>(() => PathRules.SafeExtractBaseName(bad));
+
+    [Fact]
+    public void SafeExtractBaseName_AcceptsNormalFolderName()
+        => Assert.Equal("2026 归档", PathRules.SafeExtractBaseName("2026 归档"));
 }

@@ -65,6 +65,7 @@ static class Program
                 Tools = new ProcessToolRunner(),
                 Reporter = new AppLogReporter(),
                 Benchmark = new BenchService(),
+                Executor = new ThreadJobExecutor(),
                 CacheRoot = Settings.CacheRoot(),
                 Clock = TimeProvider.System,
             };
