@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using Amazon.Runtime;
 using Amazon.S3;
@@ -115,15 +116,42 @@ public sealed class S3ObjectStore : IObjectStore
     /// 分卷探测：key 本身不存在，就按 key.001/.002/… 探测（HEAD 便宜，不列举）
     public List<ObjectKey> VolumeKeys(ObjectKey key, int max = 100000)
     {
-        var list = new List<ObjectKey>();
-        if (!Exists(key.Append(".001"))) return list;
-        for (int i = 1; i <= max; i++)
+        if (!Exists(key.Append(".001"))) return new List<ObjectKey>();
+        var prefix = Config.ObjectKey(key.Value) + ".";
+        try
         {
-            var k = key.Append("." + i.ToString("000"));
-            if (!Exists(k)) break;
-            list.Add(k);
+            var cfg = Config;
+            using var client = new AmazonS3Client(new BasicAWSCredentials(cfg.AccessKey, cfg.SecretKey), cfg.AwsClientConfig());
+            var found = new List<(int Num, string Tail)>();
+            string? token = null;
+            do
+            {
+                var resp = client.ListObjectsV2Async(new ListObjectsV2Request { BucketName = cfg.Bucket, Prefix = prefix, ContinuationToken = token }).GetAwaiter().GetResult();
+                foreach (var o in resp.S3Objects ?? new List<S3Object>())
+                {
+                    var tail = o.Key.StartsWith(prefix, StringComparison.Ordinal) ? o.Key[prefix.Length..] : "";
+                    if (tail.Length >= 3 && tail.Length <= 9 && tail.All(char.IsDigit) && int.TryParse(tail, out var n)) found.Add((n, tail));
+                }
+                token = resp.IsTruncated == true ? resp.NextContinuationToken : null;
+            } while (!string.IsNullOrEmpty(token) && found.Count < max);
+            if (found.Count == 0) return new List<ObjectKey>();
+            found.Sort((a, b) => a.Num.CompareTo(b.Num));
+            var list = new List<ObjectKey>();
+            foreach (var (_, tail) in found) { if (list.Count >= max) break; list.Add(key.Append("." + tail)); }
+            return list;
         }
-        return list;
+        catch
+        {
+            // 无列举权限时退回旧的 HEAD 连续探测
+            var list = new List<ObjectKey>();
+            for (int i = 1; i <= max; i++)
+            {
+                var k = key.Append("." + i.ToString("000"));
+                if (!Exists(k)) break;
+                list.Add(k);
+            }
+            return list;
+        }
     }
 
     public (long Bytes, int Parts) UploadMultipart(string localPath, ObjectKey key, int partMb, int threads,

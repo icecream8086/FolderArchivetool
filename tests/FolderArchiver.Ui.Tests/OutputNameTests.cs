@@ -82,6 +82,22 @@ public class OutputNameTests
     }
 
     [Fact]
+    public void ManualName_WithInvalidPathChar_IsRejected()
+    {
+        Assert.Throws<InvalidOperationException>(() => OutputName.FromUser("bad:name"));
+    }
+
+    [Theory]
+    [InlineData("CON")]
+    [InlineData("nul.txt")]
+    [InlineData("COM1")]
+    [InlineData("lpt9.tar.zst")]
+    public void ManualName_WindowsReservedDevice_IsRejected(string name)
+    {
+        Assert.Throws<InvalidOperationException>(() => OutputName.FromUser(name));
+    }
+
+    [Fact]
     public void EmptyLeaf_FallsBackToArchive()
         => Assert.Equal("archive_20261211_194512.tar.zst", OutputName.Resolve(null, "", T0));
 

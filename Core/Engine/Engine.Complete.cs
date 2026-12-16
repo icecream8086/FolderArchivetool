@@ -33,7 +33,7 @@ public static partial class Engine
                 res.Failure = new JobError(JobErrorKind.ArchiveTool, I18n.T("e.archiveFailed", rcT, rcZ), job.RootFailure());
                 if (!ctx.ToS3)
                 {
-                    try { job.Stream.Part?.Dispose(); if (File.Exists(ctx.PendingPart)) File.Delete(ctx.PendingPart); } catch { }
+                    try { job.Stream.Part?.Dispose(); if (job.Runtime.Files.FileExists(ctx.PendingPart)) job.Runtime.Files.DeleteFile(ctx.PendingPart); } catch { }
                 }
                 return res;
             }
@@ -82,13 +82,13 @@ public static partial class Engine
             if (ctx.Staged)
             {
                 var target = Path.Combine(Path.GetDirectoryName(ctx.PendingFinal)!, Path.GetFileName(v));
-                total += new FileInfo(v).Length;
-                File.Move(v, target, true);
+                total += job.Runtime.Files.FileLength(v);
+                job.Runtime.Files.MoveFile(v, target, true);
                 finalVols.Add(target);
             }
             else
             {
-                total += new FileInfo(v).Length;
+                total += job.Runtime.Files.FileLength(v);
                 finalVols.Add(v);
             }
         }
@@ -105,12 +105,12 @@ public static partial class Engine
     /// 单文件收尾：暂存改名、写分段信息、写档案
     static JobResult FinishSingleFile(Job job, JobResult res, ArchiveCtx ctx)
     {
-        if (ctx.Staged) File.Move(ctx.PendingPart, ctx.PendingFinal, true);
-        res.Bytes = new FileInfo(ctx.PendingFinal).Length;
+        if (ctx.Staged) job.Runtime.Files.MoveFile(ctx.PendingPart, ctx.PendingFinal, true);
+        res.Bytes = job.Runtime.Files.FileLength(ctx.PendingFinal);
         res.Ok = true;
         if (job.Seg.Info != null)
         {
-            try { Segments.Save(ctx.PendingFinal, job.Seg.Info); res.Warnings.Add(I18n.T("e.segmentsSaved", Segments.PathFor(ctx.PendingFinal))); }
+            try { Segments.Save(job.Runtime.Files, ctx.PendingFinal, job.Seg.Info); res.Warnings.Add(I18n.T("e.segmentsSaved", Segments.PathFor(ctx.PendingFinal))); }
             catch { }
         }
         try { res.Manifest = EmitManifest(job, null, null, ctx.PendingFinal); }

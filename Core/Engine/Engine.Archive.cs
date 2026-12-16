@@ -66,17 +66,17 @@ public static partial class Engine
         if (!AnsiSafe(ctx.Leaf))
             throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.unsafeNames", 1, AnsiCodePage, ctx.Leaf)));
 
-        ctx.Ignore = GitIgnoreSupport.Filter(gitIgnorePath);   // 排除规则唯一来源：.gitignore（取反/锚定交给轮子）
+        ctx.Ignore = GitIgnoreSupport.Filter(job.Runtime.Files, gitIgnorePath);   // 排除规则唯一来源：.gitignore（取反/锚定交给轮子）
 
         // 一次遍历拿总数 + 清单（后面按 unit 轮转分配，不再走第二遍目录树）
-        var scan = ScanSource(ctx.SrcFull, ctx.Ignore, 20, null, collect: true);
+        var scan = ScanSource(job.Runtime.Files, ctx.SrcFull, ctx.Ignore, 20, null, collect: true);
         ctx.IgnoredRoots = scan.IgnoredRoots;
         job.ScannedFiles = scan.Files;
         if (scan.IgnoredRoots.Count > 0) job.Runtime.Reporter.UiLine(I18n.T("e.ignoredRoots", scan.IgnoredRoots.Count));
 
         int cap = threads > 0 ? threads : Environment.ProcessorCount;
         var bench = job.Runtime.Benchmark.LoadFor(ctx.SrcFull);
-        var plan = Planner.Create(scan, level, threads, ctx.SrcFull, cap, bench, pack ?? "single");
+        var plan = Planner.Create(job.Runtime.Files, scan, level, threads, ctx.SrcFull, cap, bench, pack ?? "single");
 
         ctx.ShardCount = plan.ShardCount;
         if (shards > 0) ctx.ShardCount = shards;                                  // 显式 --shards 覆盖
@@ -153,7 +153,7 @@ public static partial class Engine
         ctx.Stamp = now.ToString("yyyyMMdd_HHmmss");
         // 输出名走 OutputName（纯规则）：手动名 / 时间戳名 / 已存在就加 _2、_3…
         // 以前这里是 File.Create 直接截断：同名再跑一次会把上一份归档**静默覆盖**掉。
-        Func<string, bool>? exists = string.IsNullOrEmpty(destDir) ? null : name => File.Exists(Path.Combine(destDir, name));
+        Func<string, bool>? exists = string.IsNullOrEmpty(destDir) ? null : name => job.Runtime.Files.FileExists(Path.Combine(destDir, name));
         ctx.FileName = OutputName.Resolve(outFileName, ctx.Leaf, now, exists);
         if (!string.IsNullOrWhiteSpace(outFileName) && exists != null &&
             ctx.FileName != OutputName.FromUser(outFileName))
@@ -185,13 +185,13 @@ public static partial class Engine
             // 分片 / 分卷必须落本地：分片要按片续传，分卷要知道每卷边界（压缩流无法回放）
             var safe = new string(ctx.Key.Value.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c).ToArray()).Replace('/', '_');
             job.MpDir = Path.Combine(job.Runtime.CacheRoot, "fa-up", safe);
-            Directory.CreateDirectory(job.MpDir);
+            job.Runtime.Files.CreateDirectory(job.MpDir);
 
-            var hasState = Directory.EnumerateFiles(job.MpDir, "*.upstate").Any()
-                           || File.Exists(Path.Combine(job.MpDir, "volstate.json"));
+            var hasState = job.Runtime.Files.EnumerateFiles(job.MpDir, "*.upstate").Any()
+                           || job.Runtime.Files.FileExists(Path.Combine(job.MpDir, "volstate.json"));
             if (hasState && ctx.VolumeMb > 0)
             {
-                var vols = VolumeFiles(job.MpDir);
+                var vols = VolumeFiles(job.Runtime.Files, job.MpDir);
                 if (vols.Count > 0)
                 {
                     job.ResumeVolumes = vols.Select(v => v.path).ToList();
@@ -208,8 +208,8 @@ public static partial class Engine
             }
             else if (hasState)
             {
-                var resume = Directory.EnumerateFiles(job.MpDir, "*.tar.zst")
-                                      .FirstOrDefault(f => File.Exists(f + ".upstate"));
+                var resume = job.Runtime.Files.EnumerateFiles(job.MpDir, "*.tar.zst")
+                                      .FirstOrDefault(f => job.Runtime.Files.FileExists(f + ".upstate"));
                 if (resume != null)
                 {
                     ctx.PendingPart = resume;
@@ -227,21 +227,21 @@ public static partial class Engine
             if (!hasState)
             {
                 // 干净开始：清掉上次残留，避免新旧混在一起
-                try { foreach (var f in Directory.EnumerateFiles(job.MpDir)) File.Delete(f); } catch { }
+                try { foreach (var f in job.Runtime.Files.EnumerateFiles(job.MpDir, "*")) job.Runtime.Files.DeleteFile(f); } catch { }
                 ctx.PendingPart = Path.Combine(job.MpDir, ctx.FileName);
             }
             return false;
         }
 
         if (string.IsNullOrEmpty(destDir)) throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.pickDest")));
-        Directory.CreateDirectory(destDir);
+        job.Runtime.Files.CreateDirectory(destDir);
         var destFull = PathRules.NormalizeDir(destDir);
         ctx.PendingFinal = Path.Combine(destFull, ctx.FileName);
         ctx.Staged = destFull.StartsWith(ctx.SrcFull + "\\", StringComparison.OrdinalIgnoreCase);
         ctx.PendingPart = ctx.Staged
             ? Path.Combine(job.Runtime.CacheRoot, "fa-" + ctx.Stamp, ctx.FileName + ".part")
             : ctx.PendingFinal;
-        if (ctx.Staged) Directory.CreateDirectory(Path.GetDirectoryName(ctx.PendingPart)!);
+        if (ctx.Staged) job.Runtime.Files.CreateDirectory(Path.GetDirectoryName(ctx.PendingPart)!);
         return false;
     }
 
@@ -249,8 +249,8 @@ public static partial class Engine
     static void HookupResume(Job job, ArchiveCtx ctx, IObjectStore s3, int partMb, int upThreads)
     {
         job.St.TotalBytes = job.ResumeVolumes != null
-            ? job.ResumeVolumes.Sum(f => new FileInfo(f).Length)
-            : new FileInfo(ctx.PendingPart).Length;
+            ? job.ResumeVolumes.Sum(f => job.Runtime.Files.FileLength(f))
+            : job.Runtime.Files.FileLength(ctx.PendingPart);
         job.Complete = MakeMpComplete(job, s3, ctx.Key, partMb, upThreads, ctx.PendingPart, ctx.PendingFinal, ctx.ToMp);
         AttachMonitor(job, true, false, ctx.PendingPart, ctx.PendingFinal);
     }
@@ -278,8 +278,8 @@ public static partial class Engine
         job.DisplaySource = ctx.SrcFull;
         job.Runtime.Reporter.Info(I18n.T("e.archiveStart", job.Kind, ctx.SrcFull, ctx.PendingFinal, ctx.Level, ctx.Threads, job.VolumeMb, job.WantManifest));
 
-        if (ctx.VolumeMb > 0) job.Stream.PartVol = new VolumeWriter(ctx.PendingPart, ctx.VolumeMb * 1024L * 1024L);
-        else if (!ctx.ToS3 || ctx.ToMp) job.Stream.Part = File.Create(ctx.PendingPart);
+        if (ctx.VolumeMb > 0) job.Stream.PartVol = new VolumeWriter(job.Runtime.Files, ctx.PendingPart, ctx.VolumeMb * 1024L * 1024L);
+        else if (!ctx.ToS3 || ctx.ToMp) job.Stream.Part = job.Runtime.Files.Create(ctx.PendingPart);
         if (job.Stream.PartVol != null) job.Stream.Part = job.Stream.PartVol;
     }
 
@@ -290,7 +290,7 @@ public static partial class Engine
         if (ctx.Units != null && job.Stream.Part != null)
         {
             job.Pipe.Dir = Path.Combine(job.Runtime.CacheRoot, "fa-shard-" + ctx.Stamp);
-            Directory.CreateDirectory(job.Pipe.Dir);
+            job.Runtime.Files.CreateDirectory(job.Pipe.Dir);
             CleanStaleShards(job, job.Pipe.Dir);                       // 被 kill 的旧作业留下的临时片
             int lanes = Math.Min(ctx.ShardCount, ctx.Units.Length);
             int compLanes = Math.Clamp(Math.Min(4, ctx.Units.Length), 1, 4);

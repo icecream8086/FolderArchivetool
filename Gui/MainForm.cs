@@ -11,7 +11,7 @@ public sealed partial class MainForm : Form
 {
     TabStrip tabs = null!;
     Panel pageHost = null!;
-    Panel tpArchive = null!, tpExtract = null!, tpBackup = null!, tpRestore = null!;
+    UserControl tpArchive = null!, tpExtract = null!, tpBackup = null!, tpRestore = null!;
 
     TextBox txtSrc = null!, txtDest = null!, txtExclude = null!, txtExcludeUp = null!, txtArc = null!, txtOut = null!, txtUpSrc = null!, txtUpPrefix = null!, txtUpKey = null!, txtDownKey = null!, txtDownOut = null!, txtName = null!;
     Button btnSrc = null!, btnDest = null!, btnArc = null!, btnOut = null!, btnUpSrc = null!, btnDownOut = null!, btnStart = null!, btnCancel = null!, btnOpenDest = null!, btnBench = null!;
@@ -87,10 +87,7 @@ public sealed partial class MainForm : Form
         tabs = new TabStrip { Dock = DockStyle.Fill, Font = new Font("Microsoft YaHei UI", 8.75F) };
         pageHost = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Back, Padding = new Padding(0, 6, 0, 0) };
 
-        tpArchive = BuildArchiveTab();
-        tpExtract = BuildExtractTab();
-        tpBackup = BuildBackupTab();
-        tpRestore = BuildRestoreTab();
+        BindViews();
         foreach (var pg in new[] { tpArchive, tpExtract, tpBackup, tpRestore })
         {
             pg.Dock = DockStyle.Fill;
@@ -178,7 +175,7 @@ public sealed partial class MainForm : Form
         var faDrop = Environment.GetEnvironmentVariable("FA_DROP_IGNORE");
         if (!string.IsNullOrEmpty(faDrop) && File.Exists(faDrop))
         {
-            var res = GitIgnoreSupport.Load(faDrop);
+            var res = GitIgnoreSupport.Load(runtime.Files, faDrop);
             txtExclude.Text = faDrop;
             Log(I18n.T("log.excludeFrom", Path.GetFileName(faDrop), res.Rules));
         }
@@ -391,7 +388,7 @@ public sealed partial class MainForm : Form
             var paths = (string[])e.Data.GetData(DataFormats.FileDrop);
             if (paths == null || paths.Length == 0) return;
             var file = paths[0];
-            var res = GitIgnoreSupport.Load(file);
+            var res = GitIgnoreSupport.Load(runtime.Files, file);
             if (res.Rules == 0)
             {
                 Log(I18n.T("log.warn") + I18n.T("log.noRules", Path.GetFileName(file), string.Join("; ", res.Warnings.Take(2))), Color.DarkOrange);

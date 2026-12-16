@@ -6,7 +6,7 @@ namespace FolderArchiver;
 
 public static class I18n
 {
-    public static string Lang = "zh";
+    public static string Lang { get; private set; } = "zh";
 
     static readonly Dictionary<string, Dictionary<string, string>> Map = new()
     {
@@ -182,6 +182,7 @@ public static class I18n
             ["e.badKey"] = "对象 key 不合法：{0}",
             ["e.badArchiveName"] = "归档名不合法：{0}",
             ["e.archiveMissing"] = "归档文件不存在",
+            ["e.volumeMissing"] = "分卷缺失：缺少 {0}",
             ["e.segFailed"] = "解包失败：有 {0} 个分段异常",
             ["e.extractFailed"] = "解包失败：zstd={0} tar={1}",
             ["e.objectNotFound"] = "对象不存在：{0}（可直接粘贴公开链接，或填对象 key）",
@@ -405,6 +406,7 @@ public static class I18n
             ["e.badKey"] = "Invalid object key: {0}",
             ["e.badArchiveName"] = "Invalid archive name: {0}",
             ["e.archiveMissing"] = "Archive file does not exist",
+            ["e.volumeMissing"] = "Missing volume(s): {0}",
             ["e.segFailed"] = "Extract failed: {0} segments errored",
             ["e.extractFailed"] = "Extract failed: zstd={0} tar={1}",
             ["e.objectNotFound"] = "Object not found: {0} (paste the public URL or the object key)",

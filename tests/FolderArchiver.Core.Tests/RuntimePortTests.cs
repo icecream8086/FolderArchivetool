@@ -80,6 +80,7 @@ public class RuntimePortTests
     static EngineRuntime Runtime(FakeRunner runner) => new()
     {
         Tools = runner,
+        Files = new SystemFileSystem(),
         Reporter = new SilentReporter(),
         Benchmark = new EmptyBenchmark(),
         Executor = new InlineExecutor(),

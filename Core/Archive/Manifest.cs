@@ -66,33 +66,32 @@ public static class Manifest
 {
     public const int MaxFiles = 200_000;
 
-    public static string Sha256(string path)
+    public static string Sha256(IFileSystem fileSystem, string path)
     {
         try
         {
-            using var fs = File.OpenRead(path);
+            using var fs = fileSystem.OpenRead(path);
             using var sha = SHA256.Create();
             return Convert.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant();
         }
         catch { return ""; }
     }
 
-    public static (List<ManifestFile> files, bool truncated, long bytes) Scan(string root, IReadOnlyList<string> ignores)
+    public static (List<ManifestFile> files, bool truncated, long bytes) Scan(IFileSystem fileSystem, string root, IReadOnlyList<string> ignores)
     {
         var list = new List<ManifestFile>();
         long total = 0;
         bool trunc = false;
-        var opt = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
         try
         {
-            foreach (var f in Directory.EnumerateFiles(root, "*", opt))
+            foreach (var f in fileSystem.EnumerateTree(root, ignoreInaccessible: true))
             {
-                var rel = Path.GetRelativePath(root, f);
-                    if (PathRules.UnderAnyRoot(rel, ignores)) continue;   // 按路径段匹配："bin" 不该吃掉 "binary.txt"
-                var fi = new FileInfo(f);
-                total += fi.Length;
+                if (f.IsDirectory) continue;
+                var rel = Path.GetRelativePath(root, f.FullName);
+                if (PathRules.UnderAnyRoot(rel, ignores)) continue;   // 按路径段匹配："bin" 不该吃掉 "binary.txt"
+                total += f.Length;
                 if (list.Count >= MaxFiles) { trunc = true; continue; }
-                list.Add(new ManifestFile { Path = rel.Replace('\\', '/'), Size = fi.Length, MTime = fi.LastWriteTimeUtc.ToString("O") });
+                list.Add(new ManifestFile { Path = rel.Replace('\\', '/'), Size = f.Length, MTime = f.LastWriteTimeUtc.ToString("O") });
             }
         }
         catch { }
@@ -100,7 +99,7 @@ public static class Manifest
         return (list, trunc, total);
     }
 
-    public static ArchiveManifest Create(string src, string archiveFile, long bytes, long entries,
+    public static ArchiveManifest Create(IFileSystem fileSystem, string src, string archiveFile, long bytes, long entries,
                                          int level, int threads, IReadOnlyList<string> ignores, int volumeMb, IReadOnlyList<string> volumes)
     {
         var m = new ArchiveManifest
@@ -122,17 +121,17 @@ public static class Manifest
         {
             foreach (var v in volumes)
             {
-                if (!File.Exists(v)) continue;
-                m.Archive.VolumeList.Add(new VolumePart { Name = Path.GetFileName(v), Bytes = new FileInfo(v).Length, Sha256 = Sha256(v) });
+                if (!fileSystem.FileExists(v)) continue;
+                m.Archive.VolumeList.Add(new VolumePart { Name = Path.GetFileName(v), Bytes = fileSystem.FileLength(v), Sha256 = Sha256(fileSystem, v) });
             }
             m.Archive.Bytes = m.Archive.VolumeList.Sum(v => v.Bytes);
         }
-        else if (File.Exists(archiveFile))
+        else if (fileSystem.FileExists(archiveFile))
         {
-            m.Archive.Sha256 = Sha256(archiveFile);
+            m.Archive.Sha256 = Sha256(fileSystem, archiveFile);
         }
 
-        var (files, trunc, total) = Scan(src, ignores ?? Array.Empty<string>());
+        var (files, trunc, total) = Scan(fileSystem, src, ignores ?? Array.Empty<string>());
         m.Files = files;
         m.Truncated = trunc;
         m.SourceFiles = files.Count;

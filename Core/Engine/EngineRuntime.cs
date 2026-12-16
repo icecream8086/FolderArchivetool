@@ -66,6 +66,7 @@ public interface IBenchmark
 public sealed class EngineRuntime
 {
     public required IToolRunner Tools { get; init; }
+    public required IFileSystem Files { get; init; }
     public required IJobReporter Reporter { get; init; }
     public required IBenchmark Benchmark { get; init; }
     public required IJobExecutor Executor { get; init; }

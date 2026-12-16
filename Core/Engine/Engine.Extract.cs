@@ -25,8 +25,9 @@ public static partial class Engine
         job.St.Clock = r.Runtime.Clock;
         job.St.StartTimestamp = r.Runtime.Clock.GetTimestamp();
         job.St.LastTick = job.St.StartTimestamp;
+        var files = r.Runtime.Files;
         if (string.IsNullOrEmpty(outDir)) throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.pickOutDir")));
-        Directory.CreateDirectory(outDir);
+        files.CreateDirectory(outDir);
         var outFull = PathRules.NormalizeDir(outDir);
 
         string baseName;
@@ -38,7 +39,9 @@ public static partial class Engine
         }
         else
         {
-            if (string.IsNullOrEmpty(archivePath) || !File.Exists(archivePath)) throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.archiveMissing")));
+            if (string.IsNullOrEmpty(archivePath)) throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.archiveMissing")));
+            archivePath = Volumes.ResolveEntry(files, archivePath);
+            if (!files.FileExists(archivePath)) throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.archiveMissing")));
             baseName = Path.GetFileName(archivePath);
             if (Volumes.LooksLikeVolume(baseName)) baseName = Volumes.VolRxRemove(baseName);
         }
@@ -58,6 +61,10 @@ public static partial class Engine
             var keys = s3.VolumeKeys(key);
             if (keys.Count > 0)
             {
+                var s3Missing = Volumes.Missing(keys.Select(x => x.Value).ToList());
+                if (s3Missing.Count > 0)
+                    throw new JobException(new JobError(JobErrorKind.InvalidRequest,
+                        I18n.T("e.volumeMissing", string.Join(", ", s3Missing.Select(n => "." + n.ToString("000"))))));
                 long total = 0;
                 foreach (var k in keys)
                 {
@@ -80,27 +87,31 @@ public static partial class Engine
         }
         else if (Volumes.LooksLikeVolume(archivePath))
         {
-            var set = Volumes.Resolve(archivePath);
-            source = new ConcatStream(set);
-            job.St.TotalBytes = set.Sum(f => new FileInfo(f).Length);
+            var set = Volumes.Resolve(files, archivePath!);
+            var missing = Volumes.Missing(set);
+            if (missing.Count > 0)
+                throw new JobException(new JobError(JobErrorKind.InvalidRequest,
+                    I18n.T("e.volumeMissing", string.Join(", ", missing.Select(n => "." + n.ToString("000"))))));
+            source = new ConcatStream(files, set);
+            job.St.TotalBytes = set.Sum(f => files.FileLength(f));
             job.DisplaySource = string.Join(" + ", set.Select(Path.GetFileName)) + I18n.T("e.volumeSuffix", set.Count);
         }
         else
         {
-            source = File.OpenRead(archivePath);
-            job.St.TotalBytes = new FileInfo(archivePath).Length;
+            source = files.OpenRead(archivePath);
+            job.St.TotalBytes = files.FileLength(archivePath);
         }
-        Directory.CreateDirectory(target);
+        files.CreateDirectory(target);
 
         var tarArgs = new List<string> { "-xvf", "-", "-C", target };
         if (stripTop) tarArgs.Add("--strip-components=1");
 
         // 有分段信息（并行打包产生）→ 每段独立解压，段间文件不重叠
-        var segInfo = (fromS3 || extractMode == "single") ? null : Segments.Load(archivePath);
+        var segInfo = (fromS3 || extractMode == "single") ? null : Segments.Load(files, archivePath!);
         if (segInfo != null && segInfo.Segments.Count > 1)
         {
             job.Kind = "extractParallel";
-            job.St.TotalBytes = new FileInfo(archivePath).Length;
+            job.St.TotalBytes = files.FileLength(archivePath);
             foreach (var seg in segInfo.Segments)
             {
                 var z = StartZstd(job, new[] { "--no-progress", "-dc", "-q" }, null, true, true, true);
@@ -119,7 +130,7 @@ public static partial class Engine
                     }
                     try
                     {
-                        using var fs = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                        using var fs = files.Open(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read);
                         fs.Seek(off, SeekOrigin.Begin);
                         var buf = new byte[1 << 20];
                         long left = len;
@@ -187,10 +198,10 @@ public static partial class Engine
             if (rcT != 0 || rcZ != 0)
             {
                 res.Failure = new JobError(JobErrorKind.ExtractTool, I18n.T("e.extractFailed", rcZ, rcT), job.RootFailure());
-                if (subdir) { try { if (Directory.Exists(target)) Directory.Delete(target, true); } catch { } }
+                if (subdir) { try { if (files.DirectoryExists(target)) files.DeleteDirectory(target, true); } catch { } }
                 return res;
             }
-            var stats = TreeStats(target);
+            var stats = TreeStats(files, target);
             res.Bytes = stats.bytes;
             res.Entries = stats.files;
             res.Ok = true;
@@ -201,19 +212,20 @@ public static partial class Engine
         return job;
     }
 
-    public static (long files, long bytes) TreeStats(string path)
+    public static (long files, long bytes) TreeStats(IFileSystem fs, string path)
     {
-        long files = 0, bytes = 0;
+        long fileCount = 0, bytes = 0;
         try
         {
-            foreach (var f in Directory.EnumerateFiles(path, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true }))
+            foreach (var e in fs.EnumerateTree(path, ignoreInaccessible: true))
             {
-                files++;
-                try { bytes += new FileInfo(f).Length; } catch { }
+                if (e.IsDirectory) continue;
+                fileCount++;
+                bytes += e.Length;
             }
         }
         catch { }
-        return (files, bytes);
+        return (fileCount, bytes);
     }
 
 }

@@ -202,12 +202,12 @@ public static partial class Engine
     }
 
     /// 写 tar 的 -T 清单（自动挑编码）
-    public static void WriteFileList(string path, IEnumerable<string> lines)
+    public static void WriteFileList(IFileSystem fs, string path, IEnumerable<string> lines)
     {
         var arr = lines as IList<string> ?? lines.ToList();
         bool ascii = arr.All(l => l.All(c => c < 128));
         var enc = ascii ? new System.Text.UTF8Encoding(false) : Ansi(false);
-        File.WriteAllLines(path, arr, enc);
+        fs.WriteAllLines(path, arr, enc);
     }
 
     /// 归档里是否带顶层目录：看第一条 entry 是否是 "<dir>/"
@@ -244,7 +244,7 @@ public static partial class Engine
     public List<string> IgnoredRoots = new();   // 最外层被 .gitignore 忽略的路径（形状：bin、sub/tmp）
     }
 
-    public static SourceScan ScanSource(string root, Func<string, bool, bool>? ignore = null, int maxEmoji = 20, List<string>[]? shardLists = null,
+    public static SourceScan ScanSource(IFileSystem fs, string root, Func<string, bool, bool>? ignore = null, int maxEmoji = 20, List<string>[]? shardLists = null,
                                         bool collect = false)
     {
         var scan = new SourceScan();
@@ -252,14 +252,12 @@ public static partial class Engine
         int round = 0;
         try
         {
-            // 用 DirectoryInfo 枚举：长度/属性来自 FindNextFile 的缓存，不再额外 stat
-            var opt = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
-            foreach (var info in new DirectoryInfo(root).EnumerateFileSystemInfos("*", opt))
+            foreach (var info in fs.EnumerateTree(root, ignoreInaccessible: true))
             {
                 var rel = Path.GetRelativePath(root, info.FullName);
                 // 统一成 '/'（.gitignore 语义与 tar 的参数都用正斜杠）
                 var relNorm = rel.Replace('\\', '/');
-                if (ignore != null && ignore(relNorm, info is DirectoryInfo))
+                if (ignore != null && ignore(relNorm, info.IsDirectory))
                 {
                     // 只记“最外层被忽略的路径”：tar 侧用它做 --exclude，子项不必再列
                     if (!PathRules.UnderAnyRoot(relNorm, scan.IgnoredRoots)) scan.IgnoredRoots.Add(relNorm);
@@ -271,11 +269,11 @@ public static partial class Engine
                 if (scan.NonBmp.Count < maxEmoji && HasNonBmp(rel)) scan.NonBmp.Add(rel);
                 if (scan.Unsafe.Count < 20 && !AnsiSafe(rel)) scan.Unsafe.Add(rel);
 
-                if (info is FileInfo fi)
+                if (!info.IsDirectory)
                 {
                     scan.Files++;
-                    scan.Bytes += fi.Length;
-                    if (fi.Length >= (8L << 20)) scan.BigBytes += fi.Length;
+                    scan.Bytes += info.Length;
+                    if (info.Length >= (8L << 20)) scan.BigBytes += info.Length;
                     scan.Rels?.Add(rel);
                     if (shardLists != null && shardLists.Length > 0)
                     {
@@ -283,7 +281,7 @@ public static partial class Engine
                         shardLists[round++ % shardLists.Length].Add(rel);
                     }
                 }
-                else if (info is DirectoryInfo)
+                else
                 {
                     scan.Dirs++;
                     // 目录也进清单：tar -T 接受目录，这样空目录不会在流水模式里丢掉
@@ -408,7 +406,11 @@ public static partial class Engine
                     bool zExit = job.Stream.Zstd == null || job.Stream.Zstd.HasExited;
                     bool segExit = job.Seg.Tars.Count == 0 || job.Seg.Tars.All(x => x.HasExited);
                     bool pipeExit = job.Pipe.Task == null || job.Pipe.Task.IsCompleted;
-                    if (tExit && zExit && segExit && pipeExit) break;
+                    if (tExit && zExit && segExit && pipeExit)
+                    {
+                        if (job.PackStartTs > 0 && job.PackSeconds <= 0) job.PackSeconds = Math.Max(0, clock.GetElapsedTime(job.PackStartTs).TotalSeconds);
+                        break;
+                    }
                     job.Runtime.Executor.Sleep(150);
                 }
                 job.Stream.P1?.Join(10000);

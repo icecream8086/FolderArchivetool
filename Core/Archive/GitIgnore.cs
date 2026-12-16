@@ -26,10 +26,10 @@ public static class GitIgnoreSupport
     public static string DefaultPath(string srcDir) => Path.Combine(srcDir, ".gitignore");
 
     /// 统计/日志用：规则条数与取反条数（不改变匹配行为）
-    public static Result Load(string gitignorePath)
+    public static Result Load(IFileSystem fs, string gitignorePath)
     {
         var r = new Result { File = gitignorePath };
-        if (string.IsNullOrWhiteSpace(gitignorePath) || !File.Exists(gitignorePath))
+        if (string.IsNullOrWhiteSpace(gitignorePath) || !fs.FileExists(gitignorePath))
         {
             r.Warnings.Add("没找到 .gitignore：" + gitignorePath);
             return r;
@@ -45,12 +45,13 @@ public static class GitIgnoreSupport
         try
         {
             var rootDir = Path.GetDirectoryName(Path.GetFullPath(gitignorePath)) ?? "";
-            if (rootDir.Length > 0 && Directory.Exists(rootDir))
+            if (rootDir.Length > 0 && fs.DirectoryExists(rootDir))
             {
                 int nested = 0;
-                foreach (var f in Directory.EnumerateFiles(rootDir, ".gitignore", SearchOption.AllDirectories))
+                foreach (var e in fs.EnumerateTree(rootDir, ignoreInaccessible: true))
                 {
-                    if (string.Equals(Path.GetFullPath(f), Path.GetFullPath(gitignorePath), StringComparison.OrdinalIgnoreCase)) continue;
+                    if (e.IsDirectory || !string.Equals(Path.GetFileName(e.FullName), ".gitignore", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (string.Equals(Path.GetFullPath(e.FullName), Path.GetFullPath(gitignorePath), StringComparison.OrdinalIgnoreCase)) continue;
                     nested++;
                     if (nested >= 32) break;
                 }
@@ -71,9 +72,9 @@ public static class GitIgnoreSupport
 
     /// 过滤谓词（纯函数）：给定相对路径与是否目录，返回是否被忽略。
     /// 没有可用文件时返回 null（= 不过滤），调用方据此跳过整段逻辑。
-    public static Func<string, bool, bool>? Filter(string gitignorePath)
+    public static Func<string, bool, bool>? Filter(IFileSystem fs, string gitignorePath)
     {
-        if (string.IsNullOrWhiteSpace(gitignorePath) || !File.Exists(gitignorePath)) return null;
+        if (string.IsNullOrWhiteSpace(gitignorePath) || !fs.FileExists(gitignorePath)) return null;
         IgnoreList list;
         try { list = new IgnoreList(gitignorePath, MatchFlags.NONE); }
         catch { return null; }
@@ -85,5 +86,5 @@ public static class GitIgnoreSupport
     }
 
     /// 兼容旧调用点
-    public static Func<string, bool, bool> Matcher(string gitignorePath) => Filter(gitignorePath) ?? ((_, _) => false);
+    public static Func<string, bool, bool> Matcher(IFileSystem fs, string gitignorePath) => Filter(fs, gitignorePath) ?? ((_, _) => false);
 }

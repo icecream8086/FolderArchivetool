@@ -150,17 +150,30 @@ public static class Settings
         try
         {
             if (!File.Exists(TomlPath)) return;
-            var lines = File.ReadAllLines(TomlPath).ToList();
-            int head = lines.FindIndex(l => l.Trim() == "[" + section + "]");
-            if (head < 0) return;
-            int at = lines.FindIndex(head, l => l.TrimStart().StartsWith(key + " ") || l.TrimStart().StartsWith(key + "="));
-            var line = key + " = " + value;
-            if (at >= 0 && at > head) lines[at] = line;
-            else lines.Insert(head + 1, line);
+            var lines = PatchLines(File.ReadAllLines(TomlPath), section, key, value);
             File.WriteAllLines(TomlPath, lines, new System.Text.UTF8Encoding(false));
-            AppLog.Info($"配置写回 [{section}] {line}");
+            AppLog.Info($"配置写回 [{section}] {key} = {value}");
         }
         catch (Exception ex) { AppLog.Warn("配置写回失败: " + ex.Message); }
+    }
+
+    /// 纯函数：只在指定 [section] 到下一个 [section] 之间查找/插入 key，避免改到后面同名段里的 key。
+    public static string[] PatchLines(string[] lines, string section, string key, string value)
+    {
+        var result = lines.ToList();
+        int head = result.FindIndex(l => l.Trim() == "[" + section + "]");
+        if (head < 0) return lines;
+        int end = result.FindIndex(head + 1, l => { var t = l.Trim(); return t.StartsWith("[") && t.EndsWith("]"); });
+        if (end < 0) end = result.Count;
+        var line = key + " = " + value;
+        int at = -1;
+        for (int i = head + 1; i < end; i++)
+        {
+            var t = result[i].TrimStart();
+            if (t.StartsWith(key + " ") || t.StartsWith(key + "=")) { at = i; break; }
+        }
+        if (at >= 0) result[at] = line; else result.Insert(head + 1, line);
+        return result.ToArray();
     }
 
     public static S3Config Load(string? profile = null) => ParseS3(LoadToml(), profile, out _);

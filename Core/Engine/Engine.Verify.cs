@@ -19,7 +19,7 @@ public static partial class Engine
             }, "fa-verify-drain");
             try
             {
-                using var src = new ConcatStream(volumes);
+                using var src = new ConcatStream(runtime.Files, volumes);
                 var buf = new byte[1 << 20];
                 int n;
                 while ((n = src.Read(buf, 0, buf.Length)) > 0) p.StandardInput.Write(buf, 0, n);

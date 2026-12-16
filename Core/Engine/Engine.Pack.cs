@@ -20,7 +20,7 @@ public static partial class Engine
         long total = 0;
         foreach (var kv in job.Pipe.Units)
         {
-            try { total += new FileInfo(kv.Value).Length; } catch { }
+            try { total += job.Runtime.Files.FileLength(kv.Value); } catch { }
         }
         return total;
     }
@@ -31,15 +31,15 @@ public static partial class Engine
         try
         {
             var root = job.Runtime.CacheRoot;
-            if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return;
-            foreach (var d in Directory.EnumerateDirectories(root, "fa-shard-*"))
+            if (string.IsNullOrEmpty(root) || !job.Runtime.Files.DirectoryExists(root)) return;
+            foreach (var d in job.Runtime.Files.EnumerateDirectories(root, "fa-shard-*"))
             {
                 if (string.Equals(d, keep, StringComparison.OrdinalIgnoreCase)) continue;
                 try
                 {
-                    var last = Directory.GetLastWriteTime(d);
+                    var last = job.Runtime.Files.GetLastWriteTime(d);
                     if ((job.Runtime.Clock.GetLocalNow().DateTime - last).TotalMinutes < 10) continue;   // 可能还有别的作业在跑
-                    Directory.Delete(d, true);
+                    job.Runtime.Files.DeleteDirectory(d, true);
                     job.Runtime.Reporter.Info("清理陈旧分片目录：" + d);
                 }
                 catch { }
@@ -71,7 +71,7 @@ public static partial class Engine
         {
             var lp = Path.Combine(dir, "list" + i + ".txt");
             var lines = topPrefix.Length > 0 ? units[i].Select(r => topPrefix + r) : units[i];
-            WriteFileList(lp, lines);
+            WriteFileList(job.Runtime.Files, lp, lines);
             lists[i] = lp;
         }
 
@@ -126,7 +126,7 @@ public static partial class Engine
                         // 去掉尾部 1024 B 的 tar EOF（写普通文件时 bsdtar 不做 10 KiB 记录填充，所以正好去掉 1024）
                         try
                         {
-                            using var fs = new FileStream(shardPath, FileMode.Open, FileAccess.Write, FileShare.None);
+                            using var fs = job.Runtime.Files.Open(shardPath, FileMode.Open, FileAccess.Write, FileShare.None);
                             if (fs.Length >= 1024) fs.SetLength(fs.Length - 1024);
                         }
                         catch { }
@@ -145,21 +145,21 @@ public static partial class Engine
                     {
                         if (job.Cancelled) return;
                         long len = 0;
-                        try { len = new FileInfo(path).Length; } catch { }
+                        try { len = job.Runtime.Files.FileLength(path); } catch { }
                         if (len > (16L << 20))
                         {
                             // 大 unit：压成临时帧文件，写线程再推进 sink（内存不随体积涨）
                             var framePath = path + ".zst";
-                            using (var src = File.OpenRead(path))
-                            using (var dst = File.Create(framePath))
+                            using (var src = job.Runtime.Files.OpenRead(path))
+                            using (var dst = job.Runtime.Files.Create(framePath))
                                 CompressTo(src, dst, level, zThreads, job);
-                            try { File.Delete(path); } catch { }        // 裸 tar 立刻删，别占盘
+                            try { job.Runtime.Files.DeleteFile(path); } catch { }        // 裸 tar 立刻删，别占盘
                             frameQ.Add(new Frame { Direct = framePath, Files = units[idx].Count });
                         }
                         else
                         {
                             var data = CompressToArray(path, level, zThreads, job);
-                            try { File.Delete(path); } catch { }
+                            try { job.Runtime.Files.DeleteFile(path); } catch { }
                             frameQ.Add(new Frame { Data = data, Files = units[idx].Count });
                         }
                         Interlocked.Add(ref job.Pipe.DoneFiles, units[idx].Count);
@@ -202,7 +202,7 @@ public static partial class Engine
                     if (f.Data != null) sink.Write(f.Data, 0, f.Data.Length);
                     else
                     {
-                        using var fs = File.OpenRead(f.Direct!);
+                        using var fs = job.Runtime.Files.OpenRead(f.Direct!);
                         var buf = new byte[1 << 20];
                         int n;
                         while ((n = fs.Read(buf, 0, buf.Length)) > 0) sink.Write(buf, 0, n);
@@ -214,7 +214,7 @@ public static partial class Engine
                     if (info.Segments.Count % 5 == 0 || info.Segments.Count == units.Length)
                         job.Runtime.Reporter.UiLine(I18n.T("ui.pipeProgress", info.Segments.Count, units.Length,
                             totalBytes > 0 ? (int)(Math.Min(offset, totalBytes) * 100 / totalBytes) : 0, info.Segments.Count));
-                    if (f.Direct != null) { try { File.Delete(f.Direct); } catch { } }
+                    if (f.Direct != null) { try { job.Runtime.Files.DeleteFile(f.Direct); } catch { } }
                 }
                 if (job.Cancelled) throw new OperationCanceledException();
                 // 整卷收尾的 tar EOF 必须也在 zstd 帧里，否则文件尾是裸字节，zstd -t 会报 unsupported format
@@ -234,7 +234,7 @@ public static partial class Engine
                 try { frameQ.Dispose(); } catch { }
                 if (!job.Cancelled)
                 {
-                    try { Directory.Delete(dir, true); } catch { }
+                    try { job.Runtime.Files.DeleteDirectory(dir, true); } catch { }
                     double sec = job.Runtime.Clock.GetElapsedTime(startedAt).TotalSeconds;
                     job.Runtime.Reporter.Info(I18n.T("e.framesDone", info.Segments.Count, info.TotalBytes));
                     double outMb = info.TotalBytes / 1048576.0;
@@ -277,7 +277,7 @@ public static partial class Engine
     /// 小帧：压进内存
     static byte[] CompressToArray(string path, int level, int threads, Job job)
     {
-        using var src = File.OpenRead(path);
+        using var src = job.Runtime.Files.OpenRead(path);
         var ms = new MemoryStream();
         CompressTo(src, ms, level, threads, job);
         return ms.ToArray();

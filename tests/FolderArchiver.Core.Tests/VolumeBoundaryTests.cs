@@ -24,7 +24,7 @@ public class VolumeBoundaryTests
         for (int i = 1; i <= 1001; i++)
             File.WriteAllText(Path.Combine(tmp.Path, "big.tar.zst." + i.ToString("000")), "x");
 
-        var fromLast = Volumes.Resolve(Path.Combine(tmp.Path, "big.tar.zst.1001"));
+        var fromLast = Volumes.Resolve(new SystemFileSystem(), Path.Combine(tmp.Path, "big.tar.zst.1001"));
         Assert.Equal(1001, fromLast.Count);
         Assert.EndsWith("big.tar.zst.001", fromLast[0]);
         Assert.EndsWith("big.tar.zst.1001", fromLast[^1]);        // 数字序，不是字符串序

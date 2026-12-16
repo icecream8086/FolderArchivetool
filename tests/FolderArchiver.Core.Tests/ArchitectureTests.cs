@@ -151,4 +151,26 @@ public class ArchitectureTests
             }
         }
     }
+
+    [Fact]
+    public void Engine_FileOperations_GoThroughIFileSystem()
+    {
+        var pat = new Regex(@"\bFile\.(Exists|Open|Create|Read|Write|Delete|Move|Copy)\b|\bDirectory\.(Exists|Create|Delete|Enumerate|Get)\b|\bnew\s+(FileStream|FileInfo|DirectoryInfo)\b");
+        var engineSources = Directory.EnumerateFiles(Path.Combine(Root(), "Core", "Engine"), "Engine*.cs", SearchOption.TopDirectoryOnly)
+            .Where(f => { var n = Path.GetFileName(f); return n == "Engine.cs" || n.StartsWith("Engine."); });
+        var bad = engineSources.SelectMany(f => File.ReadLines(f)
+                .Where(l => !l.TrimStart().StartsWith("//", StringComparison.Ordinal) && pat.IsMatch(l))
+                .Select(l => Path.GetFileName(f) + ": " + l.Trim())).ToArray();
+        Assert.Empty(bad);
+    }
+
+    [Fact]
+    public void Core_Source_UsesIFileSystem()
+    {
+        var pat = new Regex(@"\bFile\.(Exists|Open|Create|Read|Write|Delete|Move|Copy)\b|\bDirectory\.(Exists|Create|Delete|Enumerate|Get)\b|\bnew\s+(FileStream|FileInfo|DirectoryInfo)\b");
+        var bad = CoreSources().SelectMany(f => File.ReadLines(f)
+                .Where(l => !l.TrimStart().StartsWith("//", StringComparison.Ordinal) && pat.IsMatch(l))
+                .Select(l => Path.GetRelativePath(Root(), f) + ": " + l.Trim())).ToArray();
+        Assert.Empty(bad);
+    }
 }

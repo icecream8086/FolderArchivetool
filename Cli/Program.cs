@@ -28,6 +28,7 @@ try
     var runtime = new EngineRuntime
     {
         Tools = new ProcessToolRunner(),
+        Files = new SystemFileSystem(),
         Reporter = new AppLogReporter { EchoUiToConsole = true },
         Benchmark = new BenchService(),
         Executor = new ThreadJobExecutor(),

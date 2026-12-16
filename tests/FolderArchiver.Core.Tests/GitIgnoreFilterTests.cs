@@ -16,7 +16,7 @@ public class GitIgnoreFilterTests
     {
         var tmp = new TempDir();
         var gi = tmp.Write(".gitignore", rules);
-        var f = GitIgnoreSupport.Filter(gi);
+        var f = GitIgnoreSupport.Filter(new SystemFileSystem(), gi);
         Assert.NotNull(f);
         return (tmp, f!);
     }
@@ -85,7 +85,7 @@ public class GitIgnoreFilterTests
     [Fact]
     public void MissingGitignore_MeansNoFiltering()
     {
-        Assert.Null(GitIgnoreSupport.Filter(Path.Combine(Path.GetTempPath(), "nope-" + Guid.NewGuid().ToString("N") + ".gitignore")));
+        Assert.Null(GitIgnoreSupport.Filter(new SystemFileSystem(), Path.Combine(Path.GetTempPath(), "nope-" + Guid.NewGuid().ToString("N") + ".gitignore")));
     }
 
 [Fact]
@@ -100,7 +100,7 @@ public class GitIgnoreFilterTests
         File.WriteAllText(Path.Combine(tmp.Path, "src.cs"), "x");
         var gi = tmp.Write(".gitignore", "*.log\n!keep.log\nbuild/\n");
 
-        var scan = Engine.ScanSource(tmp.Path, GitIgnoreSupport.Filter(gi), 20, null, collect: true);
+        var scan = Engine.ScanSource(new SystemFileSystem(), tmp.Path, GitIgnoreSupport.Filter(new SystemFileSystem(), gi), 20, null, collect: true);
         Assert.Equal(new[] { "a.log", "build" }, scan.IgnoredRoots.ToArray());   // 只有最外层
         Assert.Equal(3, scan.Files);            // .gitignore 自己 + keep.log + src.cs（被忽略的 a.log/ build 不算）
         Assert.DoesNotContain("a.log", scan.Rels!);

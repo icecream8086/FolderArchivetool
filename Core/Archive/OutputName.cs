@@ -21,6 +21,12 @@ public static class OutputName
         if (string.IsNullOrWhiteSpace(n)) throw new InvalidOperationException(I18n.T("e.nameEmpty"));
         if (!n.EndsWith(Ext, StringComparison.OrdinalIgnoreCase) && !n.EndsWith(".zst", StringComparison.OrdinalIgnoreCase))
             n += Ext;
+        var stem = n.Split('.')[0];
+        var reserved = stem.Equals("CON", StringComparison.OrdinalIgnoreCase) || stem.Equals("PRN", StringComparison.OrdinalIgnoreCase)
+            || stem.Equals("AUX", StringComparison.OrdinalIgnoreCase) || stem.Equals("NUL", StringComparison.OrdinalIgnoreCase)
+            || (stem.Length == 4 && (stem.StartsWith("COM", StringComparison.OrdinalIgnoreCase) || stem.StartsWith("LPT", StringComparison.OrdinalIgnoreCase)) && stem[3] >= '1' && stem[3] <= '9');
+        if (n.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || reserved)
+            throw new InvalidOperationException(I18n.T("e.nameInvalid", n));
         return n;
     }
 

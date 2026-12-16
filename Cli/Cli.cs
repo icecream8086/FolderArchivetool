@@ -122,7 +122,7 @@ public static class Cli
                 case "archive":
                 {
                     var giPath = Get("gitignore") ?? Get("gitignore-path");
-                    var gi = string.IsNullOrWhiteSpace(giPath) ? null : GitIgnoreSupport.Load(giPath);
+                    var gi = string.IsNullOrWhiteSpace(giPath) ? null : GitIgnoreSupport.Load(runtime.Files, giPath);
                     if (gi != null)
                     {
                         Console.WriteLine("gitignore: " + gi);
@@ -161,7 +161,7 @@ public static class Cli
                     Console.WriteLine(I18n.T("cli.storage", cfg.Describe()));
                     bool mp = string.Equals(Get("mode"), "multipart", StringComparison.OrdinalIgnoreCase);
                     var giPath2 = Get("gitignore") ?? Get("gitignore-path");
-                    var gi2 = string.IsNullOrWhiteSpace(giPath2) ? null : GitIgnoreSupport.Load(giPath2);
+                    var gi2 = string.IsNullOrWhiteSpace(giPath2) ? null : GitIgnoreSupport.Load(runtime.Files, giPath2);
                     if (gi2 != null) Console.WriteLine("gitignore: " + gi2);
                     WarnNoBench(Get("src"));
                     var job = Engine.StartArchive(new ArchiveRequest

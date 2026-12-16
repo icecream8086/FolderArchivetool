@@ -187,7 +187,7 @@ public static partial class Bench
             if (canTar)
             {
                 var listPath = Path.Combine(work, "list.txt");
-                Engine.WriteFileList(listPath, files.Select(f => f.rel));
+                Engine.WriteFileList(new SystemFileSystem(), listPath, files.Select(f => f.rel));
                 var (rc, _, err) = RunProc(ToolLocator.Tar(), new[] { "-cf", sample, "-C", root, "-T", listPath }, 60000);
                 if (rc != 0 || !File.Exists(sample) || new FileInfo(sample).Length == 0)
                 {

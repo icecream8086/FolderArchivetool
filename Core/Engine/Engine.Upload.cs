@@ -11,10 +11,10 @@ namespace FolderArchiver;
 public static partial class Engine
 {
     /// 目录里已有的卷：name.tar.zst.001 / .002 …
-    static List<(int idx, string path, string baseName)> VolumeFiles(string dir)
+    static List<(int idx, string path, string baseName)> VolumeFiles(IFileSystem fs, string dir)
     {
         var list = new List<(int, string, string)>();
-        foreach (var f in Directory.EnumerateFiles(dir))
+        foreach (var f in fs.EnumerateFiles(dir, "*"))
         {
             var name = Path.GetFileName(f);
             if (name.EndsWith(".upstate", StringComparison.OrdinalIgnoreCase)) continue;
@@ -27,20 +27,20 @@ public static partial class Engine
         return list;
     }
 
-    static HashSet<string> LoadDone(string path)
+    static HashSet<string> LoadDone(IFileSystem fs, string path)
     {
         try
         {
-            if (File.Exists(path))
-                return new HashSet<string>(System.Text.Json.JsonSerializer.Deserialize<List<string>>(File.ReadAllText(path)) ?? new List<string>());
+            if (fs.FileExists(path))
+                return new HashSet<string>(System.Text.Json.JsonSerializer.Deserialize<List<string>>(fs.ReadAllText(path)) ?? new List<string>());
         }
         catch { }
         return new HashSet<string>();
     }
 
-    static void SaveDone(string path, HashSet<string> done)
+    static void SaveDone(IFileSystem fs, string path, HashSet<string> done)
     {
-        try { File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(done.ToList())); } catch { }
+        try { fs.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(done.ToList())); } catch { }
     }
 
     /// 档案只从一个入口出：本地写文件、S3 写对象，格式由 job.MfFormat 决定
@@ -49,7 +49,7 @@ public static partial class Engine
     {
         if (!job.WantManifest) return "";
 
-        var m = Manifest.Create(job.SrcFull, localBase ?? Path.GetFileName(key?.Value ?? ""), job.St.OutBytes, job.St.Entries,
+        var m = Manifest.Create(job.Runtime.Files, job.SrcFull, localBase ?? Path.GetFileName(key?.Value ?? ""), job.St.OutBytes, job.St.Entries,
             job.Level, job.Threads, job.IgnoredRoots, job.VolumeMb, localVolumes);
 
         if (s3VolumeKeys != null && s3 != null)
@@ -68,7 +68,7 @@ public static partial class Engine
             if (localBase != null)
             {
                 var p = (Volumes.LooksLikeVolume(localBase) ? Volumes.VolRxRemove(localBase) : localBase) + ext;
-                File.WriteAllText(p, body, utf8);
+                job.Runtime.Files.WriteAllText(p, body, utf8);
                 made.Add(p);
             }
             else if (s3 != null && key is { } ok)
@@ -145,7 +145,7 @@ public static partial class Engine
                                    IReadOnlyList<string> vols, string pendingFinal, JobResult res)
     {
         var statePath = Path.Combine(job.MpDir ?? Path.GetTempPath(), "volstate.json");
-        var done = LoadDone(statePath);
+        var done = LoadDone(job.Runtime.Files, statePath);
         var madeKeys = new List<ObjectKey>();
         long total = 0;
 
@@ -159,15 +159,15 @@ public static partial class Engine
 
             if (done.Contains(vk.Value))
             {
-                try { File.Delete(vol); } catch { }      // 之前已传成功，清理本地卷即可
+                try { job.Runtime.Files.DeleteFile(vol); } catch { }      // 之前已传成功，清理本地卷即可
                 madeKeys.Add(vk);
                 continue;
             }
             total += SendObject(job, s3, vol, vk, size, upThreads, useMultipart, total);
             madeKeys.Add(vk);
             done.Add(vk.Value);
-            SaveDone(statePath, done);
-            try { File.Delete(vol); } catch { }
+            SaveDone(job.Runtime.Files, statePath, done);
+            try { job.Runtime.Files.DeleteFile(vol); } catch { }
         }
 
         res.Bytes = total;
@@ -176,7 +176,7 @@ public static partial class Engine
         res.Ok = true;
         try { res.Manifest = EmitManifest(job, s3, key, null, null, madeKeys); }
         catch (Exception em) { res.Warnings.Add(I18n.T("e.manifestUploadFailed", em.Message)); }
-        try { if (job.MpDir != null && Directory.Exists(job.MpDir)) Directory.Delete(job.MpDir, true); } catch { }
+        try { if (job.MpDir != null && job.Runtime.Files.DirectoryExists(job.MpDir)) job.Runtime.Files.DeleteDirectory(job.MpDir, true); } catch { }
         return res;
     }
 
@@ -192,11 +192,11 @@ public static partial class Engine
         res.Bytes = SendObject(job, s3, pendingPart, key, size, upThreads, true, 0);
         res.Parts = job.UploadParts;
         res.Ok = true;
-        try { File.Delete(pendingPart); } catch { }
+        try { job.Runtime.Files.DeleteFile(pendingPart); } catch { }
         try
         {
-            if (job.MpDir != null && Directory.Exists(job.MpDir) && !Directory.EnumerateFileSystemEntries(job.MpDir).Any())
-                Directory.Delete(job.MpDir);
+            if (job.MpDir != null && job.Runtime.Files.DirectoryExists(job.MpDir) && !job.Runtime.Files.EnumerateFileSystemEntries(job.MpDir).Any())
+                job.Runtime.Files.DeleteDirectory(job.MpDir, false);
         }
         catch { }
         try { res.Manifest = EmitManifest(job, s3, key, null); }
@@ -215,7 +215,7 @@ public static partial class Engine
             return bytes;
         }
 
-        using var src = File.OpenRead(localPath);
+        using var src = job.Runtime.Files.OpenRead(localPath);
         using var sink = s3.OpenWrite(objectKey, partMb);
         var buf = new byte[1 << 20];
         long sent = 0;

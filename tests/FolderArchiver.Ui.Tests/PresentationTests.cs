@@ -97,6 +97,7 @@ public class PresentationTests
     static EngineRuntime Runtime(FakeRunner? runner = null, TimeProvider? clock = null) => new()
     {
         Tools = runner ?? new FakeRunner(),
+        Files = new SystemFileSystem(),
         Reporter = new SilentReporter(),
         Benchmark = new EmptyBenchmark(),
         Executor = new InlineExecutor(),

@@ -63,6 +63,7 @@ static class Program
             var runtime = new EngineRuntime
             {
                 Tools = new ProcessToolRunner(),
+                Files = new SystemFileSystem(),
                 Reporter = new AppLogReporter(),
                 Benchmark = new BenchService(),
                 Executor = new ThreadJobExecutor(),
