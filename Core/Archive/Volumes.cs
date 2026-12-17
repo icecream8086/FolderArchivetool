@@ -11,15 +11,17 @@ namespace FolderArchiver;
 /// 所以不需要 split/7z 那种“卷内独立压缩”，tar+zstd 的语义完全不变。
 public sealed class VolumeWriter : Stream
 {
+    readonly IFileSystem fileSystem;
     readonly string basePath;
     readonly long volSize;
     readonly List<string> files = new();
-    FileStream? fs;
+    Stream? fs;
     long inCurrent;
     int index;
 
-    public VolumeWriter(string basePath, long volumeSize)
+    public VolumeWriter(IFileSystem fileSystem, string basePath, long volumeSize)
     {
+        this.fileSystem = fileSystem;
         this.basePath = basePath;
         volSize = Math.Max(1, volumeSize);
     }
@@ -31,7 +33,7 @@ public sealed class VolumeWriter : Stream
         fs?.Dispose();
         index++;
         var p = $"{basePath}.{index:000}";
-        fs = new FileStream(p, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
+        fs = fileSystem.Open(p, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
         files.Add(p);
         inCurrent = 0;
     }
@@ -69,7 +71,7 @@ public sealed class VolumeWriter : Stream
     public override bool CanRead => false;
     public override bool CanSeek => false;
     public override bool CanWrite => true;
-    public override long Length => files.Sum(f => new FileInfo(f).Length);
+    public override long Length => files.Sum(f => fileSystem.FileLength(f));
     public override long Position { get => Length; set => throw new NotSupportedException(); }
     public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
@@ -85,7 +87,7 @@ public sealed class ConcatStream : Stream
     long read;
 
     public ConcatStream(IReadOnlyList<Func<Stream>> openers) => this.openers = openers;
-    public ConcatStream(IEnumerable<string> files) => openers = files.Select(f => (Func<Stream>)(() => File.OpenRead(f))).ToList();
+    public ConcatStream(IFileSystem fs, IEnumerable<string> files) => openers = files.Select(f => (Func<Stream>)(() => fs.OpenRead(f))).ToList();
 
     public override int Read(byte[] buffer, int offset, int count)
     {
@@ -137,12 +139,33 @@ public static class Volumes
 
     public static string VolRxRemove(string name) => VolRx.Replace(name, "");
 
+    /// 用户可能填基础归档名 x.tar.zst 而不是具体卷 x.tar.zst.001；基础文件不存在但 .001 存在时自动落到 .001。
+    public static string ResolveEntry(IFileSystem fs, string archivePath)
+        => !fs.FileExists(archivePath) && fs.FileExists(archivePath + ".001") ? archivePath + ".001" : archivePath;
+
+    /// 检查卷链是否从 .001 开始连续；返回缺失的卷号（最多列 20 个，防异常大编号拖垮）
+    public static List<int> Missing(IReadOnlyList<string> files)
+    {
+        var present = new HashSet<int>();
+        foreach (var f in files) { var n = VolIndexOf(f); if (n != int.MaxValue) present.Add(n); }
+        var missing = new List<int>();
+        if (present.Count == 0) return missing;
+        int expected = 1;
+        foreach (var n in present.OrderBy(x => x))
+        {
+            while (expected < n && missing.Count < 20) missing.Add(expected++);
+            if (n >= expected) expected = n + 1;
+            if (missing.Count >= 20) break;
+        }
+        return missing;
+    }
+
     /// 传入任意一个卷（或 .001），返回按序排列的整组卷
-    public static List<string> Resolve(string anyPath)
+    public static List<string> Resolve(IFileSystem fs, string anyPath)
     {
         var dir = Path.GetDirectoryName(Path.GetFullPath(anyPath))!;
         var baseName = VolRx.Replace(Path.GetFileName(anyPath), "");
-        var list = Directory.EnumerateFiles(dir, baseName + ".*")
+        var list = fs.EnumerateFiles(dir, baseName + ".*")
             .Where(f => VolRx.IsMatch(f))
             .OrderBy(VolIndexOf)          // 数字序：.999 < .1000（字符串序会反过来）
             .ToList();

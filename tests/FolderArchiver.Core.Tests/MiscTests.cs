@@ -35,7 +35,7 @@ public class MiscTests
         using var tmp = new TempDir();
         for (int i = 1; i <= 3; i++)
             tmp.Write($"a.tar.zst.{i:000}", $"part{i}");
-        var list = Volumes.Resolve(Path.Combine(tmp.Path, "a.tar.zst.002"));
+        var list = Volumes.Resolve(new SystemFileSystem(), Path.Combine(tmp.Path, "a.tar.zst.002"));
         Assert.Equal(3, list.Count);
         Assert.EndsWith("a.tar.zst.001", list[0]);
         Assert.EndsWith("a.tar.zst.003", list[^1]);
@@ -50,10 +50,10 @@ public class MiscTests
         info.Segments.Add(new SegmentsInfo.Segment { Offset = 0, Length = 1000, Files = 10 });
         info.Segments.Add(new SegmentsInfo.Segment { Offset = 1000, Length = 234, Files = 2 });
 
-        Segments.Save(archive, info);
+        Segments.Save(new SystemFileSystem(), archive, info);
         Assert.True(File.Exists(Segments.PathFor(archive)));
 
-        var back = Segments.Load(archive);
+        var back = Segments.Load(new SystemFileSystem(), archive);
         Assert.NotNull(back);
         Assert.Equal(2, back.Segments.Count);
         Assert.Equal(1234, back.TotalBytes);
@@ -93,11 +93,11 @@ public class MiscTests
     {
         using var tmp = new TempDir();
         var gi = tmp.Write(".gitignore", "bin/\n*.log\n# comment\n!keep.log\n");
-        var result = GitIgnoreSupport.Load(gi);
+        var result = GitIgnoreSupport.Load(new SystemFileSystem(), gi);
         Assert.Equal(3, result.Rules);            // bin/ + *.log + !keep.log（注释不算）
         Assert.Equal(1, result.Negations);
 
-        var filter = GitIgnoreSupport.Filter(gi)!;
+        var filter = GitIgnoreSupport.Filter(new SystemFileSystem(), gi)!;
         Assert.True(filter("bin", true));          // 目录被忽略
         Assert.True(filter("a.log", false));
         Assert.False(filter("keep.log", false));   // 取反规则生效（轮子保证）
@@ -109,7 +109,7 @@ public class MiscTests
         using var tmp = new TempDir();
         tmp.Write("a.txt", "12345");
         tmp.Write("sub/b.txt", "1234567890");
-        var (files, truncated, bytes) = Manifest.Scan(tmp.Path, Array.Empty<string>());
+        var (files, truncated, bytes) = Manifest.Scan(new SystemFileSystem(), tmp.Path, Array.Empty<string>());
         Assert.False(truncated);
         Assert.Equal(2, files.Count);
         Assert.Equal(15, bytes);

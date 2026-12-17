@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 
 namespace FolderArchiver;
 
@@ -24,5 +25,22 @@ public static class PathRules
         if (roots == null) return false;
         for (int i = 0; i < roots.Count; i++) if (UnderRoot(rel, roots[i])) return true;
         return false;
+    }
+
+    /// 规范目录：去尾部斜杠，但盘符/UNC 根（C:\）保留，避免 TrimEnd 后变成相对盘符路径 C:
+    public static string NormalizeDir(string path)
+    {
+        var full = Path.GetFullPath(path);
+        var root = Path.GetPathRoot(full) ?? "";
+        return full.Length > root.Length ? full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) : full;
+    }
+
+    /// 解包顶层目录名只能是单个安全路径段（拒绝空、.、..、非法文件名字符）
+    public static string SafeExtractBaseName(string? baseName)
+    {
+        var b = baseName ?? "";
+        if (b.Length == 0 || b == "." || b == ".." || b.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new JobException(new JobError(JobErrorKind.InvalidRequest, I18n.T("e.badArchiveName", b)));
+        return b;
     }
 }

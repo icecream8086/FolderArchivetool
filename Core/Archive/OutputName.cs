@@ -21,6 +21,12 @@ public static class OutputName
         if (string.IsNullOrWhiteSpace(n)) throw new InvalidOperationException(I18n.T("e.nameEmpty"));
         if (!n.EndsWith(Ext, StringComparison.OrdinalIgnoreCase) && !n.EndsWith(".zst", StringComparison.OrdinalIgnoreCase))
             n += Ext;
+        var stem = n.Split('.')[0];
+        var reserved = stem.Equals("CON", StringComparison.OrdinalIgnoreCase) || stem.Equals("PRN", StringComparison.OrdinalIgnoreCase)
+            || stem.Equals("AUX", StringComparison.OrdinalIgnoreCase) || stem.Equals("NUL", StringComparison.OrdinalIgnoreCase)
+            || (stem.Length == 4 && (stem.StartsWith("COM", StringComparison.OrdinalIgnoreCase) || stem.StartsWith("LPT", StringComparison.OrdinalIgnoreCase)) && stem[3] >= '1' && stem[3] <= '9');
+        if (n.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || reserved)
+            throw new InvalidOperationException(I18n.T("e.nameInvalid", n));
         return n;
     }
 
@@ -42,12 +48,20 @@ public static class OutputName
         if (exists == null) return want;
 
         if (!exists(want)) return want;
-        var stem = want.Substring(0, want.Length - Ext.Length);
+        var (stem, suffix) = SplitExt(want);
         for (int i = 2; i <= 999; i++)
         {
-            var candidate = stem + "_" + i + Ext;
+            var candidate = stem + "_" + i + suffix;
             if (!exists(candidate)) return candidate;
         }
         throw new InvalidOperationException(I18n.T("e.nameExhausted", stem));
+    }
+
+    /// 用户只写 .zst 时也要保留它的后缀再追加 _2，不能按 .tar.zst 的 8 个字符硬截
+    static (string Stem, string Ext) SplitExt(string name)
+    {
+        if (name.EndsWith(Ext, StringComparison.OrdinalIgnoreCase)) return (name[..^Ext.Length], name[^Ext.Length..]);
+        if (name.EndsWith(".zst", StringComparison.OrdinalIgnoreCase)) return (name[..^4], name[^4..]);
+        return (name, "");
     }
 }

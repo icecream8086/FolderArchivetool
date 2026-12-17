@@ -24,7 +24,7 @@ public static class Planner
     }
 
     /// level < 0 表示“自动”；bench 里的数字来自 bench.toml / 自学习，缺省则用保守默认
-    public static Plan Create(Engine.SourceScan scan, int level, int threads, string srcDir, int cap = 0, BenchData? bench = null, string pack = "single")
+    public static Plan Create(IFileSystem fs, Engine.SourceScan scan, int level, int threads, string srcDir, int cap = 0, BenchData? bench = null, string pack = "single")
     {
         bench ??= new BenchData();
         int limit = cap > 0 ? cap : Environment.ProcessorCount;
@@ -76,7 +76,7 @@ public static class Planner
         if (level < 0)
         {
             // 自动级别：抽样估压缩率
-            p.SampleRatio = EstimateRatio(srcDir, 4 << 20);
+            p.SampleRatio = EstimateRatio(fs, srcDir, 4 << 20);
             int cand = p.SampleRatio < 0.60 ? 9 : p.SampleRatio < 0.92 ? 3 : 1;
 
             // 级别决策：以「压缩时间不超过 tar 时间的 15%」为预算，取满足预算的最高档
@@ -99,17 +99,17 @@ public static class Planner
         return p;
     }
 
-    static double EstimateRatio(string dir, int sampleBytes)
+    static double EstimateRatio(IFileSystem fileSystem, string dir, int sampleBytes)
     {
         try
         {
             var buf = new byte[sampleBytes];
             int got = 0;
-            var opt = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
-            foreach (var f in Directory.EnumerateFiles(dir, "*", opt))
+            foreach (var e in fileSystem.EnumerateTree(dir, ignoreInaccessible: true))
             {
+                if (e.IsDirectory) continue;
                 if (got >= sampleBytes) break;
-                using var fs = File.OpenRead(f);
+                using var fs = fileSystem.OpenRead(e.FullName);
                 int n = fs.Read(buf, got, sampleBytes - got);
                 got += n;
             }

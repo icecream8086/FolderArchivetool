@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>FolderArchiver.Storage</AssemblyName>
+    <RootNamespace>FolderArchiver</RootNamespace>
+    <NoWarn>$(NoWarn);CS8618;CS8625</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Apache.OpenDAL" Version="0.4.0" />
+    <PackageReference Include="AWSSDK.S3" Version="4.1.4.3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Core\FolderArchiver.Core.csproj" />
+  </ItemGroup>
+
+</Project>

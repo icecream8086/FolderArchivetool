@@ -37,4 +37,13 @@ public class CliBehaviorTests
         }
         finally { CultureInfo.CurrentCulture = before; }
     }
+
+    [Fact]
+    public void ExitCode_MapsCancelledAndFailureOnce()
+    {
+        Assert.Equal(0, Cli.ExitCodeFor(new JobResult { Ok = true }));
+        Assert.Equal(1, Cli.ExitCodeFor(new JobResult { Ok = false, Failure = new JobError(JobErrorKind.ExtractTool, "x") }));
+        Assert.Equal(1, Cli.ExitCodeFor(new JobResult { Ok = false }));
+        Assert.Equal(130, Cli.ExitCodeFor(new JobResult { Ok = false, Failure = new JobError(JobErrorKind.Cancelled, "c") }));
+    }
 }

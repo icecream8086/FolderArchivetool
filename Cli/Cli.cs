@@ -50,8 +50,9 @@ public static class Cli
         catch { }
     }
 
-    public static int Run(string[] args)
+    public static int Run(string[] args, EngineRuntime runtime, Func<S3Config, IObjectStore>? createStore = null)
     {
+        createStore ??= cfg => new S3ObjectStore(cfg);
         // 解析交给 System.CommandLine（轮子）：选项表 / --help / 未知选项 / 退出码都由它保证；
         // 这里只把它给的 ParseResult 转成老的 Get/Int/flags 视图，业务代码一行不用改。
         var inv = CliInvocation.Parse(args);
@@ -74,7 +75,6 @@ public static class Cli
             if (bad != null) { Console.WriteLine(bad); return 2; }
         }
 
-        AppLog.EchoUiToConsole = true;      // 算法状态在命令行也看得见
         // CLI 也要按 toml 的语言设置走
         try { I18n.SetLanguage(Settings.LoadUi().Language); } catch { }
 
@@ -122,7 +122,7 @@ public static class Cli
                 case "archive":
                 {
                     var giPath = Get("gitignore") ?? Get("gitignore-path");
-                    var gi = string.IsNullOrWhiteSpace(giPath) ? null : GitIgnoreSupport.Load(giPath);
+                    var gi = string.IsNullOrWhiteSpace(giPath) ? null : GitIgnoreSupport.Load(runtime.Files, giPath);
                     if (gi != null)
                     {
                         Console.WriteLine("gitignore: " + gi);
@@ -131,6 +131,7 @@ public static class Cli
                     WarnNoBench(Get("src"));
                     var job = Engine.StartArchive(new ArchiveRequest
                     {
+                        Runtime = runtime,
                         Source = Get("src"),
                         DestDir = Get("dest"),
                         Level = Int("level", 3),
@@ -148,7 +149,7 @@ public static class Cli
                     {
                         if (!flags.Contains("verify")) return 0;
                         var res = job.Result!;
-                        bool t = Verify(res.Volumes.Count > 0 ? res.Volumes[0] : res.Final, res.Volumes);
+                        bool t = Engine.Verify(runtime, res.Volumes.Count > 0 ? res.Volumes[0] : res.Final, res.Volumes);
                         Console.WriteLine(I18n.T("cli.verify", t ? "OK" : "FAIL"));
                         return t ? 0 : 2;
                     });
@@ -156,15 +157,16 @@ public static class Cli
                 case "backup":
                 {
                     var cfg = Settings.Load(Get("profile"));
-                    var s3 = new Storage(cfg);
+                    var s3 = createStore(cfg);
                     Console.WriteLine(I18n.T("cli.storage", cfg.Describe()));
                     bool mp = string.Equals(Get("mode"), "multipart", StringComparison.OrdinalIgnoreCase);
                     var giPath2 = Get("gitignore") ?? Get("gitignore-path");
-                    var gi2 = string.IsNullOrWhiteSpace(giPath2) ? null : GitIgnoreSupport.Load(giPath2);
+                    var gi2 = string.IsNullOrWhiteSpace(giPath2) ? null : GitIgnoreSupport.Load(runtime.Files, giPath2);
                     if (gi2 != null) Console.WriteLine("gitignore: " + gi2);
                     WarnNoBench(Get("src"));
                     var job = Engine.StartArchive(new ArchiveRequest
                     {
+                        Runtime = runtime,
                         Source = Get("src"),
                         Level = Int("level", 3),
                         Threads = Int("threads", 0),
@@ -185,6 +187,7 @@ public static class Cli
                 {
                     var job = Engine.StartExtract(new ExtractRequest
                     {
+                        Runtime = runtime,
                         ArchivePath = Get("arc"),
                         OutDir = Get("out"),
                         Subdir = flags.Contains("subdir"),
@@ -195,10 +198,11 @@ public static class Cli
                 case "restore":
                 {
                     var cfg = Settings.Load(Get("profile"));
-                    var s3 = new Storage(cfg);
+                    var s3 = createStore(cfg);
                     Console.WriteLine(I18n.T("cli.storage", cfg.Describe()));
                     var job = Engine.StartExtract(new ExtractRequest
                     {
+                        Runtime = runtime,
                         OutDir = Get("out"),
                         Subdir = flags.Contains("subdir"),
                         StripTop = flags.Contains("strip"),
@@ -222,8 +226,10 @@ public static class Cli
                       var cfgH = Settings.Load(Get("profile"));
                       var keyH = Get("key");
                       if (string.IsNullOrWhiteSpace(keyH)) { Console.WriteLine(I18n.T("cli.needKey")); return 2; }
-                      var (ct, cd, len) = new Storage(cfgH).Head(keyH);
-                      Console.WriteLine(I18n.T("cli.headLine", keyH, ct, cd, Fmt.Human(len)));
+                      var s3h = createStore(cfgH);
+                      var kh = s3h.ResolveKey(keyH);
+                      var (ct, cd, len) = s3h.Head(kh);
+                      Console.WriteLine(I18n.T("cli.headLine", kh.Value, ct, cd, Fmt.Human(len)));
                       return 0;
                   }
                   case "fixmeta":
@@ -231,25 +237,27 @@ public static class Cli
                       var cfgF = Settings.Load(Get("profile"));
                       var keyF = Get("key");
                       if (string.IsNullOrWhiteSpace(keyF)) { Console.WriteLine(I18n.T("cli.needKey")); return 2; }
-                      var s3f = new Storage(cfgF);
-                      var vols = s3f.VolumeKeys(keyF);
-                      var targets = vols.Count > 0 ? vols : new List<string> { keyF };
+                      var s3f = createStore(cfgF);
+                      var keyFObj = s3f.ResolveKey(keyF);
+                      var vols = s3f.VolumeKeys(keyFObj);
+                      var targets = vols.Count > 0 ? vols : new List<ObjectKey> { keyFObj };
                       foreach (var t in targets)
                       {
                           s3f.SetMeta(t);
-                          Console.WriteLine(I18n.T("cli.metaFixed", t, UploadMeta.ContentType(t)));
+                          Console.WriteLine(I18n.T("cli.metaFixed", t.Value, UploadMeta.ContentType(t.Value)));
                       }
                       return 0;
                   }
                 case "s3get":
                 {
                     var cfg = Settings.Load(Get("profile"));
-                    var s3 = new Storage(cfg);
-                    var (stream, len) = s3.OpenRead(Get("key"));
+                    var s3 = createStore(cfg);
+                    var keyObj = s3.ResolveKey(Get("key"));
+                    var (stream, len) = s3.OpenRead(keyObj);
                     var outFile = Get("out");
                     using (var fs = File.Create(outFile)) stream.CopyTo(fs);
                     stream.Dispose();
-                    Console.WriteLine($"GET {Get("key")} → {outFile}  {new FileInfo(outFile).Length} B (stat {len})");
+                    Console.WriteLine($"GET {keyObj.Value} → {outFile}  {new FileInfo(outFile).Length} B (stat {len})");
                     return 0;
                 }
                 case "s3mp":
@@ -261,23 +269,24 @@ public static class Cli
                     int partMb = Int("part-mb", cfg.PartSizeMb);
                     int up = Int("up-threads", 4);
                     Console.WriteLine(I18n.T("cli.parts", partMb, up, new FileInfo(file).Length / 1048576.0));
-                    using var up2 = new MultipartUploader(cfg);
+                    using var up2 = createStore(cfg);
                     var sw = System.Diagnostics.Stopwatch.StartNew();
-                    var (bytes, parts) = up2.Upload(file, Get("key"), partMb, up, (b, n) =>
+                    var keyUp = up2.ResolveKey(Get("key"));
+                    var (bytes, parts) = up2.UploadMultipart(file, keyUp, partMb, up, (b, n) =>
                         Console.WriteLine(I18n.T("cli.uploaded", b / 1048576.0, n)), CancellationToken.None);
-                    Console.WriteLine(I18n.T("cli.s3done", cfg.Bucket, up2.ObjectKey(Get("key")), bytes / 1048576.0, parts, sw.Elapsed.TotalSeconds));
+                    Console.WriteLine(I18n.T("cli.s3done", cfg.Bucket, up2.FullKey(keyUp), bytes / 1048576.0, parts, sw.Elapsed.TotalSeconds));
                     return 0;
                 }
                 case "s3test":
                 {
                     var cfg = Settings.Load(Get("profile"));
                     Console.WriteLine(I18n.T("cli.storage", cfg.Describe()));
-                    var s3 = new Storage(cfg);
-                    string key = Get("key", "test/hello.txt");
+                    var s3 = createStore(cfg);
+                    ObjectKey key = s3.ResolveKey(Get("key", "test/hello.txt"));
                     try
                     {
                         var body = System.Text.Encoding.UTF8.GetBytes("hello " + DateTime.Now.Ticks);
-                        using (var w = s3.OpenWrite(key)) { w.Write(body, 0, body.Length); }
+                        using (var w = s3.OpenWrite(key)) { w.Write(body, 0, body.Length); w.Flush(); w.Complete(); }
                         Console.WriteLine("PUT ok bytes=" + body.Length);
                         Console.WriteLine("EXISTS ok=" + s3.Exists(key));
                         var (stream, len) = s3.OpenRead(key);
@@ -315,59 +324,13 @@ public static class Cli
         Console.WriteLine(I18n.T("cli.done", done.Final, Fmt.Human(done.Bytes), done.Entries, done.Seconds));
         foreach (var w in done.Warnings.Take(3)) Console.WriteLine(I18n.T("cli.warn", w));
         if (done.Manifest != "") Console.WriteLine(I18n.T("cli.manifest", done.Manifest));
-        if (!done.Ok) { Console.WriteLine(I18n.T("cli.fail", done.Error)); return 1; }
+        if (!done.Ok) { Console.WriteLine(I18n.T("cli.fail", done.Error)); return ExitCodeFor(done); }
         return after();
     }
 
+    /// CLI 退出码的唯一映射：成功 0 / 取消 130 / 其他失败 1。
+    public static int ExitCodeFor(JobResult r)
+        => r.Ok ? 0 : r.Failure?.Kind == JobErrorKind.Cancelled ? 130 : 1;
 
-    /// 校验：单文件用 zstd -t；分卷则把各卷拼成一条流喂 zstd -dc（帧校验 + 退出码）
-    public static bool Verify(string archive, IReadOnlyList<string> volumes = null)
-    {
-        if (volumes != null && volumes.Count > 0)
-        {
-            var psi = new System.Diagnostics.ProcessStartInfo(Engine.ZstdExe())
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            psi.ArgumentList.Add("-dc");
-            psi.ArgumentList.Add("-q");
-            var p = System.Diagnostics.Process.Start(psi)!;
-            var drain = new System.Threading.Thread(() =>
-            {
-                try { var buf = new byte[1 << 16]; while (p.StandardOutput.BaseStream.Read(buf, 0, buf.Length) > 0) { } } catch { }
-            }) { IsBackground = true };
-            drain.Start();
-            try
-            {
-                using var src = new ConcatStream(volumes);
-                var buf = new byte[1 << 20];
-                int n;
-                while ((n = src.Read(buf, 0, buf.Length)) > 0) p.StandardInput.BaseStream.Write(buf, 0, n);
-                p.StandardInput.BaseStream.Flush();
-                p.StandardInput.Close();
-            }
-            catch { try { p.Kill(true); } catch { } return false; }
-            p.WaitForExit();
-            drain.Join(2000);
-            return p.ExitCode == 0;
-        }
 
-        var psi2 = new System.Diagnostics.ProcessStartInfo(Engine.ZstdExe())
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        foreach (var a in new[] { "--no-progress", "-t", archive }) psi2.ArgumentList.Add(a);
-        var p2 = System.Diagnostics.Process.Start(psi2)!;
-        p2.StandardOutput.ReadToEnd();
-        p2.StandardError.ReadToEnd();
-        p2.WaitForExit();
-        return p2.ExitCode == 0;
-    }
 }

@@ -2,97 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using Amazon.Runtime;
-using Amazon.S3;
-using Amazon.S3.Model;
 using DotNetEnv;
 using Tomlyn;
 using Tomlyn.Model;
 
 namespace FolderArchiver;
-
-public sealed class UiSettings
-{
-    public string Language = "auto";   // auto | zh | en
-    public string Theme = "auto";      // auto | light | dark
-    public float FontScale = 1f;       // 0.9 小 / 1.0 标准 / 1.15 大
-    public string ManifestFormat = "txt";   // txt | json | both
-    public string Pack = "single";          // single | fair | auto
-    public bool PackUser;                   // 用户是否明确选过（有机器基准时默认「自动」）
-    public string Extract = "auto";         // single | parallel | auto
-}
-
-public sealed class S3Config
-{
-    public string Endpoint = "";
-    public string Region = "us-east-1";
-    public string Bucket = "";
-    public string Prefix = "";
-    public string AccessKey = "";
-    public string SecretKey = "";
-    public string SessionToken = "";
-    public string CredSource = "";
-    public string ProfileName = "";
-    public int PartSizeMb = 8;      // 全局分片大小：越大 PUT 次数越少（A 操作计费）
-
-    public string Describe() =>
-        string.IsNullOrEmpty(Endpoint)
-            ? I18n.T("status.notConfigured")
-            : $"{Endpoint} · bucket={Bucket} · region={Region} · {I18n.T("status.cred")}={CredSource}";
-
-    /// OpenDAL 的连接选项（唯一一份：endpoint/region/凭据/path-style）
-    public Dictionary<string, string> OpenDalOptions()
-    {
-        var o = new Dictionary<string, string>
-        {
-            ["endpoint"] = Endpoint,
-            ["region"] = Region,
-            ["bucket"] = Bucket,
-            ["access_key_id"] = AccessKey,
-            ["secret_access_key"] = SecretKey,
-            ["enable_virtual_host_style"] = "false",
-            ["disable_config_load"] = "true",
-            ["disable_ec2_metadata"] = "true",
-        };
-        if (!string.IsNullOrEmpty(SessionToken)) o["session_token"] = SessionToken;
-        return o;
-    }
-
-    /// AWSSDK 的连接参数（唯一一份）：path-style + 关掉 AWS 特有校验头（RustFS/MinIO 不认）
-    public AmazonS3Config AwsClientConfig()
-    {
-        var c = new AmazonS3Config
-        {
-            ServiceURL = Endpoint,
-            ForcePathStyle = true,
-            AuthenticationRegion = Region,
-            UseHttp = Endpoint.StartsWith("http://", StringComparison.OrdinalIgnoreCase),
-            RequestChecksumCalculation = RequestChecksumCalculation.WHEN_REQUIRED,
-            ResponseChecksumValidation = ResponseChecksumValidation.WHEN_REQUIRED,
-            Timeout = TimeSpan.FromMinutes(30),
-        };
-        return c;
-    }
-
-    /// **唯一**的 key 规则：传进来的都是「逻辑 key」（不带 prefix），这里拼一次 prefix。
-    /// 幂等：已经以 prefix 开头就不再重复加 —— 两个 SDK 各自拼前缀曾经导致
-    /// 流式归档写到 archives/archives/…、分片归档写到 archives/… 的分裂。
-    public string ObjectKey(string key)
-    {
-        var k = (key ?? "").TrimStart('/');
-        var p = (Prefix ?? "").Trim('/');
-        if (p.Length == 0) return k;
-        return k.StartsWith(p + "/", StringComparison.Ordinal) ? k : p + "/" + k;
-    }
-}
-
-public sealed class SettingsBundle
-{
-    public UiSettings Ui = new();
-    public LogSettings Log = new();
-    public S3Config S3 = new();
-    public List<string> Profiles = new();
-}
 
 public static class Settings
 {
@@ -236,17 +150,30 @@ public static class Settings
         try
         {
             if (!File.Exists(TomlPath)) return;
-            var lines = File.ReadAllLines(TomlPath).ToList();
-            int head = lines.FindIndex(l => l.Trim() == "[" + section + "]");
-            if (head < 0) return;
-            int at = lines.FindIndex(head, l => l.TrimStart().StartsWith(key + " ") || l.TrimStart().StartsWith(key + "="));
-            var line = key + " = " + value;
-            if (at >= 0 && at > head) lines[at] = line;
-            else lines.Insert(head + 1, line);
+            var lines = PatchLines(File.ReadAllLines(TomlPath), section, key, value);
             File.WriteAllLines(TomlPath, lines, new System.Text.UTF8Encoding(false));
-            AppLog.Info($"配置写回 [{section}] {line}");
+            AppLog.Info($"配置写回 [{section}] {key} = {value}");
         }
         catch (Exception ex) { AppLog.Warn("配置写回失败: " + ex.Message); }
+    }
+
+    /// 纯函数：只在指定 [section] 到下一个 [section] 之间查找/插入 key，避免改到后面同名段里的 key。
+    public static string[] PatchLines(string[] lines, string section, string key, string value)
+    {
+        var result = lines.ToList();
+        int head = result.FindIndex(l => l.Trim() == "[" + section + "]");
+        if (head < 0) return lines;
+        int end = result.FindIndex(head + 1, l => { var t = l.Trim(); return t.StartsWith("[") && t.EndsWith("]"); });
+        if (end < 0) end = result.Count;
+        var line = key + " = " + value;
+        int at = -1;
+        for (int i = head + 1; i < end; i++)
+        {
+            var t = result[i].TrimStart();
+            if (t.StartsWith(key + " ") || t.StartsWith(key + "=")) { at = i; break; }
+        }
+        if (at >= 0) result[at] = line; else result.Insert(head + 1, line);
+        return result.ToArray();
     }
 
     public static S3Config Load(string? profile = null) => ParseS3(LoadToml(), profile, out _);

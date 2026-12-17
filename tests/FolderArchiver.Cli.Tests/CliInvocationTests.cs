@@ -42,6 +42,20 @@ public class CliInvocationTests
     }
 
     [Fact]
+    public void CustomExcludeOption_IsGone()
+    {
+        // 排除规则只剩 gitignore：--exclude 现在由轮子（System.CommandLine）判为未知选项
+        var inv = CliInvocation.Parse(new[] { "archive", "--exclude", "*.log" });
+        Assert.NotEmpty(inv.Errors);
+
+        var root = CliInvocation.BuildRoot();
+        var archive = root.Subcommands.First(c => c.Name == "archive");
+        var names = archive.Options.Select(o => o.Name).ToArray();
+        Assert.DoesNotContain("--exclude", names);
+        Assert.Contains("--gitignore", names);
+    }
+
+    [Fact]
     public void FlagsAreReported()
     {
         var inv = CliInvocation.Parse(new[] { "archive", "--manifest", "--full" });

@@ -11,7 +11,7 @@ public sealed partial class MainForm : Form
 {
     TabStrip tabs = null!;
     Panel pageHost = null!;
-    Panel tpArchive = null!, tpExtract = null!, tpBackup = null!, tpRestore = null!;
+    UserControl tpArchive = null!, tpExtract = null!, tpBackup = null!, tpRestore = null!;
 
     TextBox txtSrc = null!, txtDest = null!, txtExclude = null!, txtExcludeUp = null!, txtArc = null!, txtOut = null!, txtUpSrc = null!, txtUpPrefix = null!, txtUpKey = null!, txtDownKey = null!, txtDownOut = null!, txtName = null!;
     Button btnSrc = null!, btnDest = null!, btnArc = null!, btnOut = null!, btnUpSrc = null!, btnDownOut = null!, btnStart = null!, btnCancel = null!, btnOpenDest = null!, btnBench = null!;
@@ -27,13 +27,31 @@ public sealed partial class MainForm : Form
     TextBox txtLog = null!;
     Button btnLang = null!, btnTheme = null!, btnFont = null!;
 
-    System.Windows.Forms.Timer timer = null!;
     ToolTip? tipBench;
-    Job? job;
+    readonly JobController jobs = new();
+    readonly EngineRuntime runtime;
+    readonly ToolTip uiTips = new();
+    readonly Func<S3Config, IObjectStore> createStore;
     UiSettings ui = Settings.LoadUi();
 
-    public MainForm()
+    public MainForm(EngineRuntime runtime, Func<S3Config, IObjectStore> createStore)
     {
+        this.runtime = runtime;
+        this.createStore = createStore;
+        if (runtime.Reporter is AppLogReporter reporter)
+        {
+            reporter.OnUiLine = UiLog;
+            // 引擎进度来自监控线程：必须回到 UI 线程再改控件（不能在回调里直接调 OnProgress）
+            reporter.OnProgress = st =>
+            {
+                try
+                {
+                    if (IsHandleCreated && InvokeRequired) BeginInvoke(new Action(() => OnProgress(st)));
+                    else OnProgress(st);
+                }
+                catch { }
+            };
+        }
         I18n.SetLanguage(ui.Language);
         Theme.Load(ui.Theme, ui.FontScale);
 
@@ -68,10 +86,7 @@ public sealed partial class MainForm : Form
         tabs = new TabStrip { Dock = DockStyle.Fill, Font = new Font("Microsoft YaHei UI", 8.75F) };
         pageHost = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Back, Padding = new Padding(0, 6, 0, 0) };
 
-        tpArchive = BuildArchiveTab();
-        tpExtract = BuildExtractTab();
-        tpBackup = BuildBackupTab();
-        tpRestore = BuildRestoreTab();
+        BindViews();
         foreach (var pg in new[] { tpArchive, tpExtract, tpBackup, tpRestore })
         {
             pg.Dock = DockStyle.Fill;
@@ -126,11 +141,10 @@ public sealed partial class MainForm : Form
         root.Controls.Add(bottom, 0, 3);
 
         btnStart.Click += (s, e) => StartByMode();
-        btnCancel.Click += (s, e) => { if (job != null) { job.RequestCancel(); Log(I18n.T("log.cancel"), Color.DarkOrange); } };
+        btnCancel.Click += (s, e) => { if (jobs.Current != null) { jobs.Cancel(); Log(I18n.T("log.cancel"), Color.DarkOrange); } };
         btnOpenDest.Click += (s, e) => OpenTarget();
 
 
-        AppLog.Ui = UiLog;           // 算法状态 / 测机器进度都进日志框
         LoadProfiles();
         ApplyTexts();
         ApplyUiRules();
@@ -160,7 +174,7 @@ public sealed partial class MainForm : Form
         var faDrop = Environment.GetEnvironmentVariable("FA_DROP_IGNORE");
         if (!string.IsNullOrEmpty(faDrop) && File.Exists(faDrop))
         {
-            var res = GitIgnoreSupport.Load(faDrop);
+            var res = GitIgnoreSupport.Load(runtime.Files, faDrop);
             txtExclude.Text = faDrop;
             Log(I18n.T("log.excludeFrom", Path.GetFileName(faDrop), res.Rules));
         }
@@ -196,7 +210,14 @@ public sealed partial class MainForm : Form
         void Add(string text, string value)
         {
             var it = new ToolStripMenuItem(text) { Checked = ui.Language == value, ForeColor = Theme.Text, BackColor = Theme.Surface };
-            it.Click += (s, e) => { ui.Language = value; I18n.SetLanguage(value); ApplyTexts(); ApplyThemeNow(); };
+            it.Click += (s, e) =>
+            {
+                ui.Language = value;
+                Settings.Patch("ui", "language", "\"" + value + "\"");
+                I18n.SetLanguage(value);
+                ApplyTexts();
+                ApplyThemeNow();
+            };
             m.Items.Add(it);
         }
         Add(I18n.T("menu.auto"), "auto");
@@ -214,6 +235,7 @@ public sealed partial class MainForm : Form
             it.Click += (s, e) =>
             {
                 ui.FontScale = scale;
+                Settings.Patch("ui", "font_scale", scale.ToString("0.0#", System.Globalization.CultureInfo.InvariantCulture));
                 Theme.Load(ui.Theme, ui.FontScale);
                 ApplyThemeNow();
             };
@@ -231,7 +253,13 @@ public sealed partial class MainForm : Form
         void Add(string text, string value)
         {
             var it = new ToolStripMenuItem(text) { Checked = ui.Theme == value, ForeColor = Theme.Text, BackColor = Theme.Surface };
-            it.Click += (s, e) => { ui.Theme = value; Theme.Load(value); ApplyThemeNow(); };
+            it.Click += (s, e) =>
+            {
+                ui.Theme = value;
+                Settings.Patch("ui", "theme", "\"" + value + "\"");
+                Theme.Load(value, ui.FontScale);
+                ApplyThemeNow();
+            };
             m.Items.Add(it);
         }
         Add(I18n.T("menu.auto"), "auto");
@@ -304,10 +332,10 @@ public sealed partial class MainForm : Form
         lblPack.Text = I18n.T("lbl.pack");
         if (lblPackUp != null) lblPackUp.Text = I18n.T("lbl.pack");
         if (lblExtract != null) lblExtract.Text = I18n.T("lbl.extract");
-        cmbExtract?.SetItems(ExtractTexts(), Math.Max(0, cmbExtract.SelectedIndex));
-        cmbLevel?.SetItems(LevelTexts(), Math.Max(0, cmbLevel.SelectedIndex));
-        cmbPack?.SetItems(PackTexts(), Math.Max(0, cmbPack.SelectedIndex));
-        cmbPackUp?.SetItems(PackTexts(), Math.Max(0, cmbPackUp.SelectedIndex));
+        cmbExtract?.SetItems(UiOptions.ExtractTexts(), Math.Max(0, cmbExtract.SelectedIndex));
+        cmbLevel?.SetItems(UiOptions.LevelTexts(), Math.Max(0, cmbLevel.SelectedIndex));
+        cmbPack?.SetItems(UiOptions.PackTexts(), Math.Max(0, cmbPack.SelectedIndex));
+        cmbPackUp?.SetItems(UiOptions.PackTexts(), Math.Max(0, cmbPackUp.SelectedIndex));
         if (lblHintExtract != null) lblHintExtract.Text = I18n.T("hint.extractVolumes");
 
         foreach (var b in new[] { btnSrc, btnDest, btnArc, btnOut, btnUpSrc, btnDownOut }) b.Text = I18n.T("btn.browse");
@@ -316,15 +344,13 @@ public sealed partial class MainForm : Form
         chkSubdir.Text = I18n.T("chk.subdir");
         chkSubdir2.Text = I18n.T("chk.subdir");
         chkOpen.Text = I18n.T("chk.openAfter");
-        cmbLevel.SelectedIndexChanged += (s2, e2) => UpdateZstdHint();
-        numThreads.ValueChanged += (s2, e2) => UpdateZstdHint();
         chkTopDir.Text = I18n.T("chk.topDir");
         lblExcludeUp.Text = I18n.T("lbl.excludeUp");
         txtExcludeUp.PlaceholderText = I18n.T("ph.exclude");
         chkManifest.Text = I18n.T("chk.manifest");
-        var mfTexts = new[] { I18n.T("mf.txt"), I18n.T("mf.json"), I18n.T("mf.both") };
-        cmbMfFmt?.SetItems(mfTexts, MfIndex(ui.ManifestFormat));
-        cmbMfFmtUp?.SetItems(mfTexts, MfIndex(ui.ManifestFormat));
+        var mfTexts = UiOptions.MfTexts();
+        cmbMfFmt?.SetItems(mfTexts, UiOptions.MfIndex(ui.ManifestFormat));
+        cmbMfFmtUp?.SetItems(mfTexts, UiOptions.MfIndex(ui.ManifestFormat));
         chkManifestUp.Text = I18n.T("chk.manifestUp");
         btnCancel.Text = I18n.T("btn.cancel");
         btnOpenDest.Text = I18n.T("btn.openTarget");
@@ -333,10 +359,9 @@ public sealed partial class MainForm : Form
         lblName.Text = I18n.T("lbl.name");
         lblVol.Text = I18n.T("lbl.vol");
         txtName.PlaceholderText = I18n.T("ph.name");
-        var tip = new ToolTip();
-        tip.SetToolTip(numVol, I18n.T("hint.volumes"));
-        tip.SetToolTip(chkManifest, I18n.T("tip.manifest"));
-        tip.SetToolTip(numVolUp, I18n.T("hint.volumes"));
+        uiTips.SetToolTip(numVol, I18n.T("hint.volumes"));
+        uiTips.SetToolTip(chkManifest, I18n.T("tip.manifest"));
+        uiTips.SetToolTip(numVolUp, I18n.T("hint.volumes"));
         // 归档页/解包页的分卷提示
         var volHint = tpArchive.Controls.Find("volHint", true).FirstOrDefault();
         if (volHint != null) volHint.Text = I18n.T("hint.noVolumes");
@@ -355,14 +380,13 @@ public sealed partial class MainForm : Form
         box.AllowDrop = true;
         box.DragEnter += (s, e) =>
         {
-            if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy;
+            if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true) e.Effect = DragDropEffects.Copy;
         };
         box.DragDrop += (s, e) =>
         {
-            var paths = (string[])e.Data.GetData(DataFormats.FileDrop);
-            if (paths == null || paths.Length == 0) return;
+            if (e.Data?.GetData(DataFormats.FileDrop) is not string[] paths || paths.Length == 0) return;
             var file = paths[0];
-            var res = GitIgnoreSupport.Load(file);
+            var res = GitIgnoreSupport.Load(runtime.Files, file);
             if (res.Rules == 0)
             {
                 Log(I18n.T("log.warn") + I18n.T("log.noRules", Path.GetFileName(file), string.Join("; ", res.Warnings.Take(2))), Color.DarkOrange);
@@ -373,10 +397,6 @@ public sealed partial class MainForm : Form
             foreach (var w in res.Warnings.Take(3)) Log(I18n.T("log.warn") + w, Color.DarkOrange);
         };
     }
-
-    static string MfValue(int idx) => idx switch { 1 => "json", 2 => "both", _ => "txt" };
-
-    static int MfIndex(string v) => v switch { "json" => 1, "both" => 2, _ => 0 };
 
     void ShowPage(int idx)
     {
@@ -426,19 +446,18 @@ public sealed partial class MainForm : Form
     void DropFolder(TextBox box)
     {
         box.AllowDrop = true;
-        box.DragEnter += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
+        box.DragEnter += (s, e) => { if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true) e.Effect = DragDropEffects.Copy; };
         box.DragDrop += (s, e) =>
         {
-            var paths = (string[])e.Data.GetData(DataFormats.FileDrop);
-            if (paths == null || paths.Length == 0) return;
-            box.Text = Directory.Exists(paths[0]) ? paths[0] : Path.GetDirectoryName(paths[0]);
+            if (e.Data?.GetData(DataFormats.FileDrop) is not string[] paths || paths.Length == 0) return;
+            box.Text = Directory.Exists(paths[0]) ? paths[0] : Path.GetDirectoryName(paths[0]) ?? "";
         };
     }
 
-    static string PickFolder(string initial)
+    static string? PickFolder(string? initial)
     {
         using var d = new FolderBrowserDialog { ShowNewFolderButton = true };
-        if (!string.IsNullOrWhiteSpace(initial) && Directory.Exists(initial)) d.SelectedPath = initial;
+        if (!string.IsNullOrWhiteSpace(initial) && Directory.Exists(initial)) d.SelectedPath = initial!;
         return d.ShowDialog() == DialogResult.OK ? d.SelectedPath : null;
     }
 
@@ -459,7 +478,7 @@ public sealed partial class MainForm : Form
 
     void UpdateHints()
     {
-        foreach (var (cb, lbl, pfx) in new[] { (cmbProfileUp, lblUpEndpoint, txtUpPrefix), (cmbProfileDown, lblDownEndpoint, (TextBox)null) })
+        foreach (var (cb, lbl, pfx) in new[] { (cmbProfileUp, lblUpEndpoint, txtUpPrefix), (cmbProfileDown, lblDownEndpoint, (TextBox?)null) })
         {
             if (lbl == null) continue;
             var name = cb.SelectedItem?.ToString();
@@ -481,7 +500,7 @@ public sealed partial class MainForm : Form
 
     /// 源卷没有机器基准时，把「测机器」按钮标成橙色（只改颜色 + tooltip，不动文字，
     /// 免得按钮宽度变化让布局跳；输入过程中的半截路径、不存在的路径一律保持中性）
-    void MarkBenchNeed(string src)
+    void MarkBenchNeed(string? src)
     {
         try
         {
@@ -490,7 +509,7 @@ public sealed partial class MainForm : Form
             bool known = path.Length > 0 && (Directory.Exists(path) || File.Exists(path));
             bool covered = !known || Bench.CoversSource(path);      // 路径还不成立时别乱标
             btnBench.ForeColor = covered ? Theme.Text : Color.FromArgb(214, 154, 60);
-            tipBench.SetToolTip(btnBench, covered
+            tipBench?.SetToolTip(btnBench, covered
                 ? I18n.T("bench.tip")
                 : I18n.T("bench.needForVolume", VolumeOf(path)));
         }
@@ -574,10 +593,11 @@ public sealed partial class MainForm : Form
 
     void StartByMode()
     {
-        if (job != null) return;
+        if (jobs.Current != null) return;
         txtLog.Clear();
         bar.Style = ProgressBarEx.Styles.Marquee;
 
+        Job started;
         try
         {
             switch (tabs.SelectedIndex)
@@ -585,14 +605,12 @@ public sealed partial class MainForm : Form
                 case 0:
                 {
                     var src = txtSrc.Text.Trim();
-                    var dst = txtDest.Text.Trim();
-                    if (string.IsNullOrEmpty(dst) && !string.IsNullOrEmpty(src)) { dst = Path.GetDirectoryName(src.TrimEnd('\\')); txtDest.Text = dst; }
                     WarnIfNoBench(src);
-                    job = Engine.StartArchive(new ArchiveRequest
+                    var plan = JobRequestBuilder.BuildArchive(new ArchiveFormInput
                     {
                         Source = src,
-                        DestDir = dst,
-                        Level = Level(),
+                        Destination = txtDest.Text.Trim(),
+                        Level = UiOptions.Level(cmbLevel.SelectedIndex),
                         Threads = (int)numThreads.Value,
                         GitIgnorePath = txtExclude.Text,
                         OutFileName = txtName.Text,
@@ -600,70 +618,57 @@ public sealed partial class MainForm : Form
                         Manifest = chkManifest.Checked,
                         ManifestFormat = ui.ManifestFormat,
                         IncludeTopDir = chkTopDir.Checked,
-                        Pack = PackMode(),
-                    }, new Progress<JobState>(OnProgress));
+                        Pack = UiOptions.PackValue(cmbPack.SelectedIndex),
+                    }, runtime);
+                    if (plan.Destination != txtDest.Text.Trim()) txtDest.Text = plan.Destination;
+                    started = jobs.Start(Engine.StartArchive(plan.Request));
                     break;
                 }
                 case 1:
                 {
-                    var arc = txtArc.Text.Trim();
-                    var outDir = txtOut.Text.Trim();
-                    if (string.IsNullOrEmpty(outDir) && !string.IsNullOrEmpty(arc)) { outDir = Path.GetDirectoryName(arc); txtOut.Text = outDir; }
-                    bool strip = false;
-                    if (chkSubdir.Checked)
+                    var plan = JobRequestBuilder.BuildExtract(new ExtractFormInput
                     {
-                        strip = Engine.HasTopLevel(arc);
-                        if (strip) Log(I18n.T("log.stripOn"));
-                        else Log(I18n.T("log.stripOff"));
-                    }
-                    job = Engine.StartExtract(new ExtractRequest
-                    {
-                        ArchivePath = arc,
-                        OutDir = outDir,
+                        ArchivePath = txtArc.Text.Trim(),
+                        OutDir = txtOut.Text.Trim(),
                         Subdir = chkSubdir.Checked,
-                        StripTop = strip,
-                        ExtractMode = ExtractValue(cmbExtract.SelectedIndex),
-                    }, new Progress<JobState>(OnProgress));
+                        ExtractMode = UiOptions.ExtractValue(cmbExtract.SelectedIndex),
+                    }, runtime);
+                    if (plan.OutDir != txtOut.Text.Trim()) txtOut.Text = plan.OutDir;
+                    if (chkSubdir.Checked) Log(plan.StripTop ? I18n.T("log.stripOn") : I18n.T("log.stripOff"));
+                    started = jobs.Start(Engine.StartExtract(plan.Request));
                     break;
                 }
                 case 2:
                 {
                     var cfg = Settings.Load(cmbProfileUp.SelectedItem?.ToString());
                     if (string.IsNullOrEmpty(cfg.Endpoint)) throw new InvalidOperationException(I18n.T("status.notConfigured"));
-                    using var st0 = new Storage(cfg);
                     var src = txtUpSrc.Text.Trim();
-                    var key = txtUpKey.Text.Trim().TrimStart('/');
-                    if (string.IsNullOrEmpty(key))
-                    {
-                        var leaf = Path.GetFileName(src.TrimEnd('\\'));
-                        var pfx = txtUpPrefix.Text.Trim().Trim('/', '\\');
-                        key = (pfx.Length > 0 ? pfx + "/" : "") + leaf + "_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".tar.zst";
-                        txtUpKey.Text = key;
-                    }
                     bool multipart = cmbUpMode.SelectedIndex == 1;
                     int partMb = multipart ? (int)numPart.Value : 0;
                     int upThreads = multipart ? (int)numUpThreads.Value : 1;
                     // 分片大小是全局成本参数（A 操作 = PUT 次数），改了就直接写回 archiver.toml
                     if (partMb > 0) { Settings.Patch("s3", "part_size_mb", partMb.ToString()); cfg.PartSizeMb = partMb; }
                     WarnIfNoBench(src);
-                    job = Engine.StartArchive(new ArchiveRequest
+                    var plan = JobRequestBuilder.BuildBackup(new BackupFormInput
                     {
                         Source = src,
-                        Level = Level(),
-                        Threads = (int)numThreads.Value,
+                        Key = txtUpKey.Text,
+                        Prefix = txtUpPrefix.Text,
                         GitIgnorePath = txtExcludeUp.Text,
-                        Storage = new Storage(cfg),
-                        Key = key,
-                        PartMb = partMb,
+                        Level = UiOptions.Level(cmbLevel.SelectedIndex),
+                        Threads = (int)numThreads.Value,
                         Multipart = multipart,
+                        PartMb = partMb,
                         UpThreads = upThreads,
                         Manifest = chkManifestUp.Checked,
                         ManifestFormat = ui.ManifestFormat,
                         VolumeMb = (int)numVolUp.Value,
-                        Pack = PackValue(cmbPackUp.SelectedIndex),
-                    }, new Progress<JobState>(OnProgress));
+                        Pack = UiOptions.PackValue(cmbPackUp.SelectedIndex),
+                    }, runtime, createStore(cfg));
+                    if (plan.Key != txtUpKey.Text) txtUpKey.Text = plan.Key;
+                    started = jobs.Start(Engine.StartArchive(plan.Request));
                     Log(ZstdSummary() + I18n.T("log.fromArchive"));
-                    Log("s3://" + cfg.Bucket + "/" + key + "  (" + cfg.Endpoint + ")" +
+                    Log("s3://" + cfg.Bucket + "/" + plan.Key + "  (" + cfg.Endpoint + ")" +
                         (multipart
                             ? I18n.T("log.partMode", partMb, upThreads)
                             : I18n.T("log.streamMode", cfg.PartSizeMb)));
@@ -673,20 +678,15 @@ public sealed partial class MainForm : Form
                 {
                     var cfg = Settings.Load(cmbProfileDown.SelectedItem?.ToString());
                     if (string.IsNullOrEmpty(cfg.Endpoint)) throw new InvalidOperationException(I18n.T("status.notConfigured"));
-                    var key = txtDownKey.Text.Trim().TrimStart('/');
-                    if (string.IsNullOrEmpty(key)) throw new InvalidOperationException(I18n.T("lbl.key"));
-                    var outDir = txtDownOut.Text.Trim();
-                    if (string.IsNullOrEmpty(outDir)) throw new InvalidOperationException(I18n.T("lbl.restoreTo"));
-                    job = Engine.StartExtract(new ExtractRequest
+                    var plan = JobRequestBuilder.BuildRestore(new RestoreFormInput
                     {
-                        OutDir = outDir,
+                        Key = txtDownKey.Text,
+                        OutDir = txtDownOut.Text,
                         Subdir = chkSubdir2.Checked,
-                        StripTop = chkSubdir2.Checked,
-                        Storage = new Storage(cfg),
-                        Key = key,
-                        ExtractMode = ExtractValue(cmbExtract.SelectedIndex),
-                    }, new Progress<JobState>(OnProgress));
-                    Log("s3://" + cfg.Bucket + "/" + key + "  →  " + outDir);
+                        ExtractMode = UiOptions.ExtractValue(cmbExtract.SelectedIndex),
+                    }, runtime, createStore(cfg));
+                    started = jobs.Start(Engine.StartExtract(plan.Request));
+                    Log("s3://" + cfg.Bucket + "/" + plan.Request.Key + "  →  " + plan.Request.OutDir);
                     break;
                 }
             }
@@ -696,7 +696,6 @@ public sealed partial class MainForm : Form
             Log(I18n.T("log.cantStart") + ex.Message, Color.Firebrick);
             SetStatus(I18n.T("log.cantStart") + ex.Message, Color.Firebrick);
             bar.Style = ProgressBarEx.Styles.Blocks;
-            job = null;
             return;
         }
 
@@ -705,26 +704,13 @@ public sealed partial class MainForm : Form
         bar.BarColor = Theme.Accent;
         bar.Value = 0;
         SetStatus(I18n.T("status.running"));
-        _ = RunJobAsync(job);
+        _ = RunJobAsync(started);
     }
-
-    int Level() => cmbLevel.SelectedIndex switch { 0 => -1, 1 => 1, 2 => 3, 3 => 9, 4 => 15, _ => 19 };
-
-    static string[] LevelTexts() => new[] { I18n.T("lvl.auto"), I18n.T("lvl.1"), I18n.T("lvl.3"), I18n.T("lvl.9"), I18n.T("lvl.15"), I18n.T("lvl.19") };
-
-    static string[] PackTexts() => new[] { I18n.T("pack.single"), I18n.T("pack.fair"), I18n.T("pack.auto") };
-    static string[] ExtractTexts() => new[] { I18n.T("ex.single"), I18n.T("ex.parallel"), I18n.T("ex.auto") };
-    static int ExtractIndex(string v) => v switch { "single" => 0, "parallel" => 1, _ => 2 };
-    static string ExtractValue(int idx) => idx switch { 0 => "single", 1 => "parallel", _ => "auto" };
-    static int PackIndex(string v) => v switch { "fair" => 1, "auto" => 2, _ => 0 };
-    static string PackValue(int idx) => idx switch { 1 => "fair", 2 => "auto", _ => "single" };
-
-    string PackMode() => PackValue(cmbPack.SelectedIndex);
 
     /// 备份页没有独立的 zstd 控件：级别/线程沿用归档页，这里显示出来免得误会
     string ZstdSummary()
     {
-        int lv = Level();
+        int lv = UiOptions.Level(cmbLevel.SelectedIndex);
         string levelText = lv < 0 ? "auto" : lv.ToString();
         string th = numThreads.Value == 0 ? I18n.T("unit.allCores") : ((int)numThreads.Value).ToString();
         return I18n.T("summary.zstd", levelText, th);
@@ -760,7 +746,7 @@ public sealed partial class MainForm : Form
         var oldHint = lblHint.Text;
         lblHint.Text = I18n.T("bench.running", I18n.T("bench.full"));
         Log(I18n.T("bench.running", I18n.T("bench.full")), Color.DarkOrange);
-        var th = new Thread(() =>
+        runtime.Executor.StartThread(() =>
         {
             try
             {
@@ -804,8 +790,7 @@ public sealed partial class MainForm : Form
                         btnBench.Enabled = true;
                     }));
             }
-        }) { IsBackground = true };
-        th.Start();
+        }, "fa-bench");
     }
 
     /// 统一的 UI 互斥规则：流式不分卷、不并行打包；分卷不写分段；S3 恢复恒串行
@@ -816,12 +801,12 @@ public sealed partial class MainForm : Form
         var src = txtSrc.Text.Trim();
         if (src.Length == 0) { lblNamePreview.Text = ""; return; }
 
-        var leaf = Path.GetFileName(src.TrimEnd('\\'));
+        var leaf = PathText.Leaf(src);
         if (!Directory.Exists(src)) { lblNamePreview.Text = ""; return; }
 
         var dest = txtDest.Text.Trim();
         Func<string, bool>? exists = dest.Length == 0 ? null : n => File.Exists(Path.Combine(dest, n));
-        var peek = OutputName.Peek(txtName.Text, leaf, DateTime.Now, exists);
+        var peek = OutputName.Peek(txtName.Text, leaf, runtime.Clock.GetLocalNow().DateTime, exists);
         lblNamePreview.Text = I18n.T("hint.willWrite", peek.FileName) + (peek.Renamed ? "  " + I18n.T("hint.nameTaken") : "");
     }
 
@@ -829,17 +814,16 @@ public sealed partial class MainForm : Form
     {
         if (cmbUpMode == null || numPart == null) return;
         // 构造期间事件会早于其它控件创建，逐个判空
-        bool ready = numVolUp != null && cmbPackUp != null && lblHintBackup != null;
         bool mp = cmbUpMode.SelectedIndex == 1;
 
         // 规则本身抽到 UploadUiPolicy（纯函数，可单测、可用 Z3 证明互斥性）
-        var state = UploadUiPolicy.Normalize(mp, (int)numVolUp.Value, cmbPackUp.SelectedIndex);
+        var state = UploadUiPolicy.Normalize(mp, (int)(numVolUp?.Value ?? 0), cmbPackUp?.SelectedIndex ?? 0);
 
         // 分片大小 / 上传线程只在分片模式可用
         numPart.Enabled = UploadUiPolicy.PartEnabled(state);
         if (numUpThreads != null) numUpThreads.Enabled = UploadUiPolicy.ThreadsEnabled(state);
 
-        if (!ready) return;
+        if (numVolUp == null || cmbPackUp == null || lblHintBackup == null) return;
 
         // 流式：不分卷、不并行打包（两者都需要先落盘）
         if (!state.Multipart)
@@ -868,26 +852,25 @@ public sealed partial class MainForm : Form
 
         // 提示保持一行（长说明放 tooltip，避免被面板裁掉）
         string hint = mp ? I18n.T("hint.multipart") : I18n.T("hint.backup");
-        lblHintBackup.Text = hint + "  ｜  " + ZstdSummary();
+        lblHintBackup!.Text = hint + "  ｜  " + ZstdSummary();
 
-        var tips = new ToolTip();
         if (!mp)
         {
-            tips.SetToolTip(numVolUp, I18n.T("hint.streamLock"));
-            tips.SetToolTip(cmbPackUp, I18n.T("hint.streamLock"));
-            tips.SetToolTip(numPart, I18n.T("hint.streamLock"));
-            tips.SetToolTip(numUpThreads, I18n.T("hint.streamLock"));
+            uiTips.SetToolTip(numVolUp, I18n.T("hint.streamLock"));
+            uiTips.SetToolTip(cmbPackUp, I18n.T("hint.streamLock"));
+            uiTips.SetToolTip(numPart, I18n.T("hint.streamLock"));
+            uiTips.SetToolTip(numUpThreads!, I18n.T("hint.streamLock"));
         }
         else
         {
-            tips.SetToolTip(numVolUp, I18n.T("hint.volNoSeg"));
-            tips.SetToolTip(cmbPackUp, I18n.T("hint.volNoSeg"));
-            tips.SetToolTip(numPart, I18n.T("hint.multipart"));
-            tips.SetToolTip(numUpThreads, I18n.T("hint.multipart"));
+            uiTips.SetToolTip(numVolUp, I18n.T("hint.volNoSeg"));
+            uiTips.SetToolTip(cmbPackUp, I18n.T("hint.volNoSeg"));
+            uiTips.SetToolTip(numPart, I18n.T("hint.multipart"));
+            uiTips.SetToolTip(numUpThreads!, I18n.T("hint.multipart"));
         }
 
         if (Environment.GetEnvironmentVariable("FA_DUMP_UI") == "1")
-            AppLog.Info($"UI规则 mp={mp} vol={numVolUp.Value}/{numVolUp.Enabled} pack={cmbPackUp.SelectedIndex}/{cmbPackUp.Enabled} part={numPart.Enabled} up={numUpThreads.Enabled}"
+            AppLog.Info($"UI规则 mp={mp} vol={numVolUp.Value}/{numVolUp.Enabled} pack={cmbPackUp.SelectedIndex}/{cmbPackUp.Enabled} part={numPart.Enabled} up={numUpThreads?.Enabled}"
                 + $" · 归档包索引={cmbPack?.SelectedIndex} 备份包索引={cmbPackUp?.SelectedIndex} 基准可用={Bench.Usable()} 用户选过={ui.PackUser}"
                 + $" · ui.Pack={ui.Pack} toml={Settings.TomlPath}({File.Exists(Settings.TomlPath)})");
 
@@ -896,7 +879,7 @@ public sealed partial class MainForm : Form
         {
             bool parallel = cmbExtract != null && cmbExtract.SelectedIndex != 0;
             lblHintRestore.Text = I18n.T("hint.restore") + (parallel ? "  ｜  " + I18n.T("hint.s3Serial") : "");
-            if (cmbExtract != null) new ToolTip().SetToolTip(cmbExtract, I18n.T("hint.s3Serial"));
+            if (cmbExtract != null) uiTips.SetToolTip(cmbExtract, I18n.T("hint.s3Serial"));
         }
     }
 
@@ -913,7 +896,7 @@ public sealed partial class MainForm : Form
         double pct = st.TotalBytes > 0 ? Math.Min(100.0, 100.0 * st.SrcBytes / st.TotalBytes) : 0;
         if (st.TotalBytes > 0) { bar.Style = ProgressBarEx.Styles.Continuous; bar.Value = (int)pct; }
 
-        string phase = job?.Kind switch
+        string phase = jobs.Current?.Kind switch
         {
             "archive" => $"{Fmt.Human(st.SrcBytes)} / {Fmt.Human(st.TotalBytes)} ({pct:N1}%) · {Fmt.Human(st.OutBytes)}",
             "archiveS3" or "archiveS3Mp" => $"{Fmt.Human(st.SrcBytes)} / {Fmt.Human(st.TotalBytes)} ({pct:N1}%) · {Fmt.Human(st.OutBytes)} ↑",
@@ -925,17 +908,11 @@ public sealed partial class MainForm : Form
     /// 异步等作业结束（不再 300 ms 轮询）
     async Task RunJobAsync(Job started)
     {
-        JobResult r;
-        try { r = await started.Completion; }
-        catch (Exception ex) { r = new JobResult { Ok = false, Error = ex.Message }; }
-
-        var finished = started;
-        job = null;
-        finished.Dispose();
+        var r = await jobs.WaitAsync(started);
         SetRunning(false);
 
         if (r == null || !r.Ok) { OnJobFailed(r); return; }
-        await OnJobDone(finished, r);
+        await OnJobDone(started, r);
     }
 
     /// 失败/空结果：红条 + 状态行 + 日志，一处管完
@@ -965,7 +942,7 @@ public sealed partial class MainForm : Form
         if (finished.Kind == "archive" && chkVerify.Checked)
         {
             Log(I18n.T("log.verifying"));
-            bool ok = await Task.Run(() => Cli.Verify(r.Volumes.Count > 0 ? r.Volumes[0] : r.Final, r.Volumes));
+            bool ok = await Task.Run(() => Engine.Verify(runtime, r.Volumes.Count > 0 ? r.Volumes[0] : r.Final, r.Volumes));
             Log(ok ? I18n.T("log.verifyOk") : I18n.T("log.verifyFail"), ok ? Color.SeaGreen : Color.Firebrick);
             SetStatus((ok ? I18n.T("status.verifyOk") : I18n.T("status.verifyFail")) + r.Final, ok ? Color.SeaGreen : Color.Firebrick);
         }
@@ -996,7 +973,13 @@ public sealed partial class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        job?.RequestCancel();
+        jobs.Cancel();
         base.OnFormClosing(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { jobs.Dispose(); uiTips.Dispose(); tipBench?.Dispose(); }
+        base.Dispose(disposing);
     }
 }

@@ -16,6 +16,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\Core\FolderArchiver.Core.csproj" />
+    <ProjectReference Include="..\..\Presentation\FolderArchiver.Presentation.csproj" />
+    <ProjectReference Include="..\..\Runtime\FolderArchiver.Runtime.csproj" />
     <ProjectReference Include="..\FolderArchiver.TestSupport\FolderArchiver.TestSupport.csproj" />
   </ItemGroup>
 

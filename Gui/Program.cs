@@ -60,7 +60,17 @@ static class Program
             }
             catch { }
 
-            Application.Run(new MainForm());
+            var runtime = new EngineRuntime
+            {
+                Tools = new ProcessToolRunner(),
+                Files = new SystemFileSystem(),
+                Reporter = new AppLogReporter(),
+                Benchmark = new BenchService(),
+                Executor = new ThreadJobExecutor(),
+                CacheRoot = Settings.CacheRoot(),
+                Clock = TimeProvider.System,
+            };
+            Application.Run(new MainForm(runtime, cfg => new S3ObjectStore(cfg)));
             return 0;
         }
         catch (Exception ex)

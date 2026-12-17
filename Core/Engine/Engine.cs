@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -19,9 +18,10 @@ public sealed class JobState
     public long TotalBytes;
     public double Speed;
     public long LastBytes;
-    public long LastTick = System.Diagnostics.Stopwatch.GetTimestamp();
-    public long StartTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
-    public double Elapsed => System.Diagnostics.Stopwatch.GetElapsedTime(StartTimestamp).TotalSeconds;
+    public TimeProvider Clock = TimeProvider.System;
+    public long LastTick = TimeProvider.System.GetTimestamp();
+    public long StartTimestamp = TimeProvider.System.GetTimestamp();
+    public double Elapsed => Clock.GetElapsedTime(StartTimestamp).TotalSeconds;
 }
 
 public sealed class JobResult
@@ -31,7 +31,9 @@ public sealed class JobResult
     public long Bytes;
     public long Entries;
     public double Seconds;
-    public string Error;
+    public JobError? Failure;
+    /// 兼容只读文案：统一来自结构化 Failure（不再单独维护一份自由文本）
+    public string Error => Failure?.Text ?? "";
     public int Parts;
     public List<string> Warnings = new();
     public string Manifest = "";
@@ -52,10 +54,10 @@ public sealed class Job : IDisposable
     // ---- 单流三段（tar → zstd → 落盘/上传）----
     internal sealed class StreamChain
     {
-        public Process? Tar, Zstd;
+        public IToolProcess? Tar, Zstd;
         public Stream? Part;
         public VolumeWriter? PartVol;
-        public Thread? P1, P2, L1, L2;
+        public IJobWorker? P1, P2, L1, L2;
         public Task? Upload;
         public Stream? S3Stream;
     }
@@ -63,9 +65,9 @@ public sealed class Job : IDisposable
     // ---- 分段解包（每段一对 zstd/tar）----
     internal sealed class SegmentSet
     {
-        public readonly List<Process> Zstds = new();
-        public readonly List<Process> Tars = new();
-        public readonly List<Thread> Threads = new();
+        public readonly List<IToolProcess> Zstds = new();
+        public readonly List<IToolProcess> Tars = new();
+        public readonly List<IJobWorker> Threads = new();
         public SegmentsInfo? Info;
     }
 
@@ -73,9 +75,9 @@ public sealed class Job : IDisposable
     internal sealed class PipeState
     {
         public Task? Task;
-        public string Error = "";
+        public JobError? Error;
         public string Dir = "";
-        public readonly List<Process> Procs = new();               // 流水里起过的所有进程（取消时统一杀）
+        public readonly List<IToolProcess> Procs = new();          // 流水里起过的所有进程（取消时统一杀）
         public long DoneBytes, DoneFiles;                          // 已完成 unit 的源字节 / 文件数
         public readonly ConcurrentDictionary<int, string> Units = new();  // 正在打的 unit：idx → 临时 tar
     }
@@ -86,7 +88,7 @@ public sealed class Job : IDisposable
 
     // ---- 作业参数与产物 ----
     internal int VolumeMb;
-    internal Thread? Monitor;
+    internal IJobWorker? Monitor;
     internal List<string> Warn = new();
     internal Func<JobResult> Complete = () => new JobResult();
     internal int UploadParts;
@@ -101,15 +103,40 @@ public sealed class Job : IDisposable
     internal string ResumedFile;
     internal List<string> ResumeVolumes;
     internal string VolBaseName;
-    internal string PlanNote = "";
+    public string PlanNote { get; internal set; } = "";
     internal string PackMode = "single";
     internal long ScannedFiles;
     internal double PackSeconds;      // 只算 tar/压缩阶段（不含扫描、写档案），给自学习用
     internal long PackStartTs;
+    internal EngineRuntime Runtime = null!;
     readonly CancellationTokenSource cts = new();
     readonly TaskCompletionSource<JobResult> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly object failureGate = new();
+    readonly List<JobError> failures = new();
 
     public CancellationToken Token => cts.Token;
+
+    /// 后台线程/管道/驱动记录根因（线程安全）；失败汇总时优先取它，而不是最后一条工具 stderr
+    internal void RecordFailure(JobError e) { lock (failureGate) failures.Add(e); }
+    internal JobError? FirstFailure() { lock (failureGate) return failures.Count > 0 ? failures[0] : null; }
+    internal JobError? LastWarningAsError()
+    {
+        lock (Warn) return Warn.Count > 0 ? new JobError(JobErrorKind.Warning, Warn[^1]) : null;
+    }
+    /// 管道/存储根因优先；没有记录时退到最后一条警告
+    internal JobError? RootFailure()
+    {
+        lock (failureGate)
+        {
+            foreach (var kind in new[] { JobErrorKind.Storage, JobErrorKind.InputIo, JobErrorKind.OutputIo })
+            {
+                var hit = failures.FirstOrDefault(f => f.Kind == kind);
+                if (hit != null) return hit;
+            }
+            if (failures.Count > 0) return failures[0];
+        }
+        return LastWarningAsError();
+    }
 
     /// 异步边界：调用方 await 它，不再轮询 IsDone
     public Task<JobResult> Completion => tcs.Task;
@@ -122,6 +149,7 @@ public sealed class Job : IDisposable
         try { if (Stream.Tar != null && !Stream.Tar.HasExited) Stream.Tar.Kill(true); } catch { }
         try { if (Stream.Zstd != null && !Stream.Zstd.HasExited) Stream.Zstd.Kill(true); } catch { }
         lock (Pipe.Procs) foreach (var p in Pipe.Procs) { try { if (!p.HasExited) p.Kill(true); } catch { } }
+        foreach (var p in Seg.Zstds.Concat(Seg.Tars)) { try { if (!p.HasExited) p.Kill(true); } catch { } }
     }
 
     public void Dispose()
@@ -133,22 +161,6 @@ public sealed class Job : IDisposable
 
 public static partial class Engine
 {
-    // 随包二进制放 bin\ 子目录；找不到再退回 exe 同目录 / 系统目录
-    static string FindTool(string name, string systemFallback = null)
-    {
-        var dir = AppContext.BaseDirectory;
-        foreach (var p in new[] { Path.Combine(dir, "bin", name), Path.Combine(dir, name) })
-            if (File.Exists(p)) return p;
-        if (systemFallback != null)
-        {
-            var sys = Path.Combine(Environment.SystemDirectory, systemFallback);
-            if (File.Exists(sys)) return sys;
-        }
-        return name;
-    }
-
-    public static string TarExe() => FindTool("tar.exe", "tar.exe");
-
     /// bsdtar 的 -T 清单是按**当前 ANSI 代码页**解析的（实测：UTF-8/BOM/UTF-16 都会被它当成乱码，
     /// 只有 ANSI(如 CP936) 能正确读到中文名）。所以这里按内容挑编码：纯 ASCII 用 UTF-8，
     /// 含非 ASCII 就用系统 ANSI —— 前提是这个树里所有名字都得能在 ANSI 里表示。
@@ -190,27 +202,27 @@ public static partial class Engine
     }
 
     /// 写 tar 的 -T 清单（自动挑编码）
-    public static void WriteFileList(string path, IEnumerable<string> lines)
+    public static void WriteFileList(IFileSystem fs, string path, IEnumerable<string> lines)
     {
         var arr = lines as IList<string> ?? lines.ToList();
         bool ascii = arr.All(l => l.All(c => c < 128));
         var enc = ascii ? new System.Text.UTF8Encoding(false) : Ansi(false);
-        File.WriteAllLines(path, arr, enc);
+        fs.WriteAllLines(path, arr, enc);
     }
 
     /// 归档里是否带顶层目录：看第一条 entry 是否是 "<dir>/"
-    public static bool HasTopLevel(string archivePath)
+    public static bool HasTopLevel(IToolRunner tools, string archivePath)
     {
         try
         {
-            var p = Start(TarExe(), new[] { "-tf", archivePath }, null, true, false);
-            var line = p.StandardOutput.ReadLine();
+            using var p = tools.Start(new ToolLaunch("tar.exe", "tar.exe", new[] { "-tf", archivePath }, null, true, false, false));
+            using var sr = new StreamReader(p.StandardOutput);
+            var line = sr.ReadLine();
             try { if (!p.HasExited) p.Kill(true); } catch { }
             return line != null && line.Replace('\\', '/').EndsWith("/");
         }
         catch { return false; }
     }
-    public static string ZstdExe() => FindTool("zstd.exe");
 
     public static bool HasNonBmp(string s)
     {
@@ -232,7 +244,7 @@ public static partial class Engine
     public List<string> IgnoredRoots = new();   // 最外层被 .gitignore 忽略的路径（形状：bin、sub/tmp）
     }
 
-    public static SourceScan ScanSource(string root, Func<string, bool, bool>? ignore = null, int maxEmoji = 20, List<string>[]? shardLists = null,
+    public static SourceScan ScanSource(IFileSystem fs, string root, Func<string, bool, bool>? ignore = null, int maxEmoji = 20, List<string>[]? shardLists = null,
                                         bool collect = false)
     {
         var scan = new SourceScan();
@@ -240,14 +252,12 @@ public static partial class Engine
         int round = 0;
         try
         {
-            // 用 DirectoryInfo 枚举：长度/属性来自 FindNextFile 的缓存，不再额外 stat
-            var opt = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
-            foreach (var info in new DirectoryInfo(root).EnumerateFileSystemInfos("*", opt))
+            foreach (var info in fs.EnumerateTree(root, ignoreInaccessible: true))
             {
                 var rel = Path.GetRelativePath(root, info.FullName);
                 // 统一成 '/'（.gitignore 语义与 tar 的参数都用正斜杠）
                 var relNorm = rel.Replace('\\', '/');
-                if (ignore != null && ignore(relNorm, info is DirectoryInfo))
+                if (ignore != null && ignore(relNorm, info.IsDirectory))
                 {
                     // 只记“最外层被忽略的路径”：tar 侧用它做 --exclude，子项不必再列
                     if (!PathRules.UnderAnyRoot(relNorm, scan.IgnoredRoots)) scan.IgnoredRoots.Add(relNorm);
@@ -259,11 +269,11 @@ public static partial class Engine
                 if (scan.NonBmp.Count < maxEmoji && HasNonBmp(rel)) scan.NonBmp.Add(rel);
                 if (scan.Unsafe.Count < 20 && !AnsiSafe(rel)) scan.Unsafe.Add(rel);
 
-                if (info is FileInfo fi)
+                if (!info.IsDirectory)
                 {
                     scan.Files++;
-                    scan.Bytes += fi.Length;
-                    if (fi.Length >= (8L << 20)) scan.BigBytes += fi.Length;
+                    scan.Bytes += info.Length;
+                    if (info.Length >= (8L << 20)) scan.BigBytes += info.Length;
                     scan.Rels?.Add(rel);
                     if (shardLists != null && shardLists.Length > 0)
                     {
@@ -271,7 +281,7 @@ public static partial class Engine
                         shardLists[round++ % shardLists.Length].Add(rel);
                     }
                 }
-                else if (info is DirectoryInfo)
+                else
                 {
                     scan.Dirs++;
                     // 目录也进清单：tar -T 接受目录，这样空目录不会在流水模式里丢掉
@@ -284,20 +294,11 @@ public static partial class Engine
         return scan;
     }
 
-    static Process Start(string exe, IEnumerable<string> args, string workDir, bool stdout, bool stderr, bool stdin = false)
-    {
-        var psi = new ProcessStartInfo(exe)
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = stdout,
-            RedirectStandardError = stderr,
-            RedirectStandardInput = stdin,
-        };
-        if (!string.IsNullOrEmpty(workDir)) psi.WorkingDirectory = workDir;
-        foreach (var a in args) psi.ArgumentList.Add(a);
-        return Process.Start(psi)!;
-    }
+    static IToolProcess StartTar(Job job, IEnumerable<string> args, string? workDir, bool stdout, bool stderr, bool stdin = false)
+        => job.Runtime.Tools.Start(new ToolLaunch("tar.exe", "tar.exe", args.ToArray(), workDir, stdout, stderr, stdin));
+
+    static IToolProcess StartZstd(Job job, IEnumerable<string> args, string? workDir, bool stdout, bool stderr, bool stdin = false)
+        => job.Runtime.Tools.Start(new ToolLaunch("zstd.exe", null, args.ToArray(), workDir, stdout, stderr, stdin));
 
     static readonly System.Buffers.ArrayPool<byte> Pool = System.Buffers.ArrayPool<byte>.Shared;
 
@@ -329,76 +330,88 @@ public static partial class Engine
         protected override void Dispose(bool disposing) { if (disposing) { try { Close(); } catch { } } base.Dispose(disposing); }
     }
 
-    static Thread Copy(Stream from, Stream to, JobState st, bool count, List<string> warn)
+    static IJobWorker Copy(Job job, Stream from, Stream to, bool count,
+        JobErrorKind readKind = JobErrorKind.Pipe, JobErrorKind writeKind = JobErrorKind.Pipe)
     {
-        var t = new Thread(() =>
+        return job.Runtime.Executor.StartThread(() =>
         {
             var buf = Pool.Rent(1 << 20);
             try
             {
-                int n;
-                while ((n = from.Read(buf, 0, buf.Length)) > 0)
+                void Record(JobErrorKind kind, Exception ex)
                 {
-                    to.Write(buf, 0, n);
-                    if (count) Interlocked.Add(ref st.SrcBytes, n);
+                    var err = new JobError(kind, "pipe: " + ex.Message);
+                    job.RecordFailure(err);
+                    lock (job.Warn) job.Warn.Add(err.Message);
+                }
+                while (true)
+                {
+                    int n;
+                    try { n = from.Read(buf, 0, buf.Length); }
+                    catch (Exception ex) { Record(readKind, ex); break; }
+                    if (n <= 0) break;
+                    try { to.Write(buf, 0, n); }
+                    catch (Exception ex) { Record(writeKind, ex); break; }
+                    if (count) Interlocked.Add(ref job.St.SrcBytes, n);
                 }
             }
-            catch (Exception ex) { lock (warn) warn.Add("pipe: " + ex.Message); }
             finally
             {
                 Pool.Return(buf);
                 try { to.Flush(); to.Close(); } catch { }
             }
-        }) { IsBackground = true };
-        t.Start();
-        return t;
+        }, "fa-pipe-copy");
     }
 
-    static Thread Lines(StreamReader sr, JobState st, List<string> warn)
+    static IJobWorker Lines(Job job, StreamReader sr, string name)
     {
-        var t = new Thread(() =>
+        return job.Runtime.Executor.StartThread(() =>
         {
             try
             {
                 string? line;
                 while ((line = sr.ReadLine()) != null)
                 {
-                    Interlocked.Increment(ref st.Entries);
+                    Interlocked.Increment(ref job.St.Entries);
                     if (line.StartsWith("tar:") || line.StartsWith("tar.exe:") || line.StartsWith("zstd:"))
-                        lock (warn) warn.Add(line);
+                        lock (job.Warn) job.Warn.Add(line);
                 }
             }
             catch { }
-        }) { IsBackground = true };
-        t.Start();
-        return t;
+        }, name);
     }
 
-    static void AttachMonitor(Job job, bool toS3, bool staged, string pendingPart, string pendingFinal, IProgress<JobState>? progress = null)
+    static void AttachMonitor(Job job, bool toS3, bool staged, string? pendingPart, string? pendingFinal)
     {
-        job.Monitor = new Thread(() =>
+        job.Monitor = job.Runtime.Executor.StartThread(() =>
         {
-            var lastReport = System.Diagnostics.Stopwatch.GetTimestamp();
+            var clock = job.Runtime.Clock;
+            var reporter = job.Runtime.Reporter;
+            var lastReport = clock.GetTimestamp();
             try
             {
                 // 看门狗：上传失败或进程卡住时主动杀，避免管道互相等待
-                var deadline = DateTime.UtcNow.AddHours(12);
-                while (DateTime.UtcNow < deadline)
+                var deadline = clock.GetUtcNow().AddHours(12);
+                while (clock.GetUtcNow() < deadline)
                 {
 
-                    if (progress != null && System.Diagnostics.Stopwatch.GetElapsedTime(lastReport).TotalMilliseconds >= 250)
+                    if (clock.GetElapsedTime(lastReport).TotalMilliseconds >= 250)
                     {
                         Tick(job);
-                        try { progress.Report(job.St); } catch { }
-                        lastReport = System.Diagnostics.Stopwatch.GetTimestamp();
+                        try { reporter.Progress(job.St); } catch { }
+                        lastReport = clock.GetTimestamp();
                     }
 
                     bool tExit = job.Stream.Tar == null || job.Stream.Tar.HasExited;
                     bool zExit = job.Stream.Zstd == null || job.Stream.Zstd.HasExited;
                     bool segExit = job.Seg.Tars.Count == 0 || job.Seg.Tars.All(x => x.HasExited);
                     bool pipeExit = job.Pipe.Task == null || job.Pipe.Task.IsCompleted;
-                    if (tExit && zExit && segExit && pipeExit) break;
-                    Thread.Sleep(150);
+                    if (tExit && zExit && segExit && pipeExit)
+                    {
+                        if (job.PackStartTs > 0 && job.PackSeconds <= 0) job.PackSeconds = Math.Max(0, clock.GetElapsedTime(job.PackStartTs).TotalSeconds);
+                        break;
+                    }
+                    job.Runtime.Executor.Sleep(150);
                 }
                 job.Stream.P1?.Join(10000);
                 job.Stream.P2?.Join(10000);
@@ -413,44 +426,43 @@ public static partial class Engine
                 try { job.Pipe.Task?.Wait(10 * 60 * 1000); } catch { }
 
                 var res = job.Complete();
-                if (job.Cancelled) { res.Ok = false; res.Error = I18n.T("e.cancelled"); }
+                if (job.Cancelled) { res.Ok = false; res.Failure = new JobError(JobErrorKind.Cancelled, I18n.T("e.cancelled")); }
                 job.Result = res;
             }
             catch (Exception ex)
             {
-                AppLog.Error(I18n.T("e.internalJob"), ex);
-                job.Result = new JobResult { Ok = false, Final = job.Final, Error = I18n.T("e.internal", ex.Message) };
+                reporter.Error(I18n.T("e.internalJob"), ex);
+                job.Result = new JobResult { Ok = false, Final = job.Final, Failure = new JobError(JobErrorKind.Internal, I18n.T("e.internal", ex.Message)) };
             }
             finally
             {
                 try
                 {
                     var r = job.Result;
-                    if (r == null) AppLog.Warn(I18n.T("e.noResult"));
-                    else if (r.Ok) AppLog.Info(I18n.T("e.done", r.Final, r.Bytes, r.Entries, r.Seconds));
-                    else AppLog.Error(I18n.T("e.failed", r.Error));
-                    foreach (var w in r?.Warnings ?? new List<string>()) AppLog.Warn(w);
+                    if (r == null) reporter.Warn(I18n.T("e.noResult"));
+                    else if (r.Ok) reporter.Info(I18n.T("e.done", r.Final, r.Bytes, r.Entries, r.Seconds));
+                    else reporter.Error(I18n.T("e.failed", r.Error));
+                    foreach (var w in r?.Warnings ?? new List<string>()) reporter.Warn(w);
                     // 自学习：把这次实测的端到端每文件耗时按分片数归档回 bench.toml
                     if (r is { Ok: true })
         {
             // 自学习用「打包阶段」耗时：单流与流水的可比性靠这个，不然扫描时间会把单流算得更慢
             double sec = job.PackSeconds > 0 ? job.PackSeconds : r.Seconds;
-            Bench.Learn((int)job.ScannedFiles, r.Bytes, sec, job.ShardUsed, job.Level, job.SrcFull);
+            job.Runtime.Benchmark.Learn((int)job.ScannedFiles, r.Bytes, sec, job.ShardUsed, job.Level, job.SrcFull);
         }
                 }
                 catch { }
-                job.Finish(job.Result ?? new JobResult { Ok = false, Error = I18n.T("e.unknown") });
+                job.Finish(job.Result ?? new JobResult { Ok = false, Failure = new JobError(JobErrorKind.Unknown, I18n.T("e.unknown")) });
             }
-        }) { IsBackground = true };
-        job.Monitor.Start();
+        }, "fa-monitor");
     }
 
 
     public static void Tick(Job job)
     {
         var st = job.St;
-        var now = System.Diagnostics.Stopwatch.GetTimestamp();
-        var dt = System.Diagnostics.Stopwatch.GetElapsedTime(st.LastTick, now).TotalSeconds;
+        var now = st.Clock.GetTimestamp();
+        var dt = st.Clock.GetElapsedTime(st.LastTick, now).TotalSeconds;
         if (dt >= 0.3)
         {
             var cur = job.Kind == "archive" ? st.OutBytes : st.SrcBytes;

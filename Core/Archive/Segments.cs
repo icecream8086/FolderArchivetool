@@ -31,24 +31,24 @@ public static class Segments
         return n + ".segments.json";
     }
 
-    public static void Save(string archivePath, SegmentsInfo info)
+    public static void Save(IFileSystem fs, string archivePath, SegmentsInfo info)
     {
         try
         {
             info.Created = DateTimeOffset.Now.ToString("yyyy-MM-ddTHH:mm:sszzz");
-            File.WriteAllText(PathFor(archivePath), JsonSerializer.Serialize(info, new JsonSerializerOptions { WriteIndented = true }),
+            fs.WriteAllText(PathFor(archivePath), JsonSerializer.Serialize(info, new JsonSerializerOptions { WriteIndented = true }),
                 new System.Text.UTF8Encoding(false));
         }
         catch { }
     }
 
-    public static SegmentsInfo? Load(string archivePath)
+    public static SegmentsInfo? Load(IFileSystem fs, string archivePath)
     {
         try
         {
             var p = PathFor(archivePath);
-            if (!File.Exists(p)) return null;
-            var info = JsonSerializer.Deserialize<SegmentsInfo>(File.ReadAllText(p));
+            if (!fs.FileExists(p)) return null;
+            var info = JsonSerializer.Deserialize<SegmentsInfo>(fs.ReadAllText(p));
             return info?.Segments.Count > 1 ? info : null;
         }
         catch { return null; }

@@ -6,7 +6,7 @@ namespace FolderArchiver;
 
 public static class I18n
 {
-    public static string Lang = "zh";
+    public static string Lang { get; private set; } = "zh";
 
     static readonly Dictionary<string, Dictionary<string, string>> Map = new()
     {
@@ -179,9 +179,13 @@ public static class I18n
             ["e.uploadFailedResume"] = "上传失败（临时文件与 .upstate 已保留，用同一个 key 重跑即续传）：{0}\n临时文件：{1}",
             ["e.pickOutDir"] = "请先选择解包到的文件夹",
             ["e.needKey"] = "请先填对象 key",
+            ["e.badKey"] = "对象 key 不合法：{0}",
+            ["e.badArchiveName"] = "归档名不合法：{0}",
             ["e.archiveMissing"] = "归档文件不存在",
+            ["e.volumeMissing"] = "分卷缺失：缺少 {0}",
             ["e.segFailed"] = "解包失败：有 {0} 个分段异常",
             ["e.extractFailed"] = "解包失败：zstd={0} tar={1}",
+            ["e.objectNotFound"] = "对象不存在：{0}（可直接粘贴公开链接，或填对象 key）",
             ["e.plan"] = "调度：{0} 文件 · 平均 {1} → level {2}",
             ["e.planShard"] = " · 建议 {0} 分片",
             ["e.planReason"] = " · {0}",
@@ -399,9 +403,13 @@ public static class I18n
             ["e.uploadFailedResume"] = "Upload failed (temp files and .upstate kept; rerun with the same key to resume): {0}\nTemp file: {1}",
             ["e.pickOutDir"] = "Pick an output folder first",
             ["e.needKey"] = "Object key is required",
+            ["e.badKey"] = "Invalid object key: {0}",
+            ["e.badArchiveName"] = "Invalid archive name: {0}",
             ["e.archiveMissing"] = "Archive file does not exist",
+            ["e.volumeMissing"] = "Missing volume(s): {0}",
             ["e.segFailed"] = "Extract failed: {0} segments errored",
             ["e.extractFailed"] = "Extract failed: zstd={0} tar={1}",
+            ["e.objectNotFound"] = "Object not found: {0} (paste the public URL or the object key)",
             ["e.plan"] = "Plan: {0} files · avg {1} → level {2}",
             ["e.planShard"] = " · {0} shards suggested",
             ["e.planReason"] = " · {0}",

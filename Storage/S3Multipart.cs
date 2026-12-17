@@ -44,7 +44,7 @@ public sealed class MultipartUploader : IDisposable
 
     /// 返回本次真正上传的字节数与传统完成的分片总数
     public (long bytes, int parts) Upload(string file, string key, int partMb, int threads,
-        Action<long, int> progress, CancellationToken ct)
+        Action<long, int>? progress, CancellationToken ct)
     {
         var len = new FileInfo(file).Length;
           // 分片计划与 OpenDAL 流式路径共用 S3PartSize.Plan：long 计算、5 MiB–5 GiB、片数 ≤ 10000
