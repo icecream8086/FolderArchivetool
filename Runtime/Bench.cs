@@ -251,7 +251,7 @@ public static partial class Bench
     }
 
     // ---------------- 自学习回写 ----------------
-    public static void Learn(int files, long bytes, double seconds, int shards, int level, string srcDir = null)
+    public static void Learn(int files, long bytes, double seconds, int shards, int level, string? srcDir = null)
     {
         try
         {
@@ -330,8 +330,8 @@ public static partial class Bench
 
     // toml 取值小工具
     static string S(TomlTable? t, string k, string dflt = "") => t != null && t.TryGetValue(k, out var v) && v != null ? v.ToString() ?? dflt : dflt;
-    static int I(TomlTable t, string k, int dflt = 0) => t != null && t.TryGetValue(k, out var v) && v != null && int.TryParse(v.ToString(), out var r) ? r : dflt;
-    static double D(TomlTable t, string k, double dflt = 0) =>
+    static int I(TomlTable? t, string k, int dflt = 0) => t != null && t.TryGetValue(k, out var v) && v != null && int.TryParse(v.ToString(), out var r) ? r : dflt;
+    static double D(TomlTable? t, string k, double dflt = 0) =>
         t != null && t.TryGetValue(k, out var v) && v != null &&
         double.TryParse(v.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var r) ? r : dflt;
 }

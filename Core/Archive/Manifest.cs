@@ -100,7 +100,7 @@ public static class Manifest
     }
 
     public static ArchiveManifest Create(IFileSystem fileSystem, string src, string archiveFile, long bytes, long entries,
-                                         int level, int threads, IReadOnlyList<string> ignores, int volumeMb, IReadOnlyList<string> volumes)
+                                         int level, int threads, IReadOnlyList<string> ignores, int volumeMb, IReadOnlyList<string>? volumes)
     {
         var m = new ArchiveManifest
         {

@@ -27,7 +27,6 @@ public sealed partial class MainForm : Form
     TextBox txtLog = null!;
     Button btnLang = null!, btnTheme = null!, btnFont = null!;
 
-    System.Windows.Forms.Timer timer = null!;
     ToolTip? tipBench;
     readonly JobController jobs = new();
     readonly EngineRuntime runtime;
@@ -381,12 +380,11 @@ public sealed partial class MainForm : Form
         box.AllowDrop = true;
         box.DragEnter += (s, e) =>
         {
-            if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy;
+            if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true) e.Effect = DragDropEffects.Copy;
         };
         box.DragDrop += (s, e) =>
         {
-            var paths = (string[])e.Data.GetData(DataFormats.FileDrop);
-            if (paths == null || paths.Length == 0) return;
+            if (e.Data?.GetData(DataFormats.FileDrop) is not string[] paths || paths.Length == 0) return;
             var file = paths[0];
             var res = GitIgnoreSupport.Load(runtime.Files, file);
             if (res.Rules == 0)
@@ -448,19 +446,18 @@ public sealed partial class MainForm : Form
     void DropFolder(TextBox box)
     {
         box.AllowDrop = true;
-        box.DragEnter += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
+        box.DragEnter += (s, e) => { if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true) e.Effect = DragDropEffects.Copy; };
         box.DragDrop += (s, e) =>
         {
-            var paths = (string[])e.Data.GetData(DataFormats.FileDrop);
-            if (paths == null || paths.Length == 0) return;
-            box.Text = Directory.Exists(paths[0]) ? paths[0] : Path.GetDirectoryName(paths[0]);
+            if (e.Data?.GetData(DataFormats.FileDrop) is not string[] paths || paths.Length == 0) return;
+            box.Text = Directory.Exists(paths[0]) ? paths[0] : Path.GetDirectoryName(paths[0]) ?? "";
         };
     }
 
-    static string PickFolder(string initial)
+    static string? PickFolder(string? initial)
     {
         using var d = new FolderBrowserDialog { ShowNewFolderButton = true };
-        if (!string.IsNullOrWhiteSpace(initial) && Directory.Exists(initial)) d.SelectedPath = initial;
+        if (!string.IsNullOrWhiteSpace(initial) && Directory.Exists(initial)) d.SelectedPath = initial!;
         return d.ShowDialog() == DialogResult.OK ? d.SelectedPath : null;
     }
 
@@ -481,7 +478,7 @@ public sealed partial class MainForm : Form
 
     void UpdateHints()
     {
-        foreach (var (cb, lbl, pfx) in new[] { (cmbProfileUp, lblUpEndpoint, txtUpPrefix), (cmbProfileDown, lblDownEndpoint, (TextBox)null) })
+        foreach (var (cb, lbl, pfx) in new[] { (cmbProfileUp, lblUpEndpoint, txtUpPrefix), (cmbProfileDown, lblDownEndpoint, (TextBox?)null) })
         {
             if (lbl == null) continue;
             var name = cb.SelectedItem?.ToString();
@@ -503,7 +500,7 @@ public sealed partial class MainForm : Form
 
     /// 源卷没有机器基准时，把「测机器」按钮标成橙色（只改颜色 + tooltip，不动文字，
     /// 免得按钮宽度变化让布局跳；输入过程中的半截路径、不存在的路径一律保持中性）
-    void MarkBenchNeed(string src)
+    void MarkBenchNeed(string? src)
     {
         try
         {
@@ -512,7 +509,7 @@ public sealed partial class MainForm : Form
             bool known = path.Length > 0 && (Directory.Exists(path) || File.Exists(path));
             bool covered = !known || Bench.CoversSource(path);      // 路径还不成立时别乱标
             btnBench.ForeColor = covered ? Theme.Text : Color.FromArgb(214, 154, 60);
-            tipBench.SetToolTip(btnBench, covered
+            tipBench?.SetToolTip(btnBench, covered
                 ? I18n.T("bench.tip")
                 : I18n.T("bench.needForVolume", VolumeOf(path)));
         }
@@ -817,17 +814,16 @@ public sealed partial class MainForm : Form
     {
         if (cmbUpMode == null || numPart == null) return;
         // 构造期间事件会早于其它控件创建，逐个判空
-        bool ready = numVolUp != null && cmbPackUp != null && lblHintBackup != null;
         bool mp = cmbUpMode.SelectedIndex == 1;
 
         // 规则本身抽到 UploadUiPolicy（纯函数，可单测、可用 Z3 证明互斥性）
-        var state = UploadUiPolicy.Normalize(mp, (int)numVolUp.Value, cmbPackUp.SelectedIndex);
+        var state = UploadUiPolicy.Normalize(mp, (int)(numVolUp?.Value ?? 0), cmbPackUp?.SelectedIndex ?? 0);
 
         // 分片大小 / 上传线程只在分片模式可用
         numPart.Enabled = UploadUiPolicy.PartEnabled(state);
         if (numUpThreads != null) numUpThreads.Enabled = UploadUiPolicy.ThreadsEnabled(state);
 
-        if (!ready) return;
+        if (numVolUp == null || cmbPackUp == null || lblHintBackup == null) return;
 
         // 流式：不分卷、不并行打包（两者都需要先落盘）
         if (!state.Multipart)
@@ -856,25 +852,25 @@ public sealed partial class MainForm : Form
 
         // 提示保持一行（长说明放 tooltip，避免被面板裁掉）
         string hint = mp ? I18n.T("hint.multipart") : I18n.T("hint.backup");
-        lblHintBackup.Text = hint + "  ｜  " + ZstdSummary();
+        lblHintBackup!.Text = hint + "  ｜  " + ZstdSummary();
 
         if (!mp)
         {
             uiTips.SetToolTip(numVolUp, I18n.T("hint.streamLock"));
             uiTips.SetToolTip(cmbPackUp, I18n.T("hint.streamLock"));
             uiTips.SetToolTip(numPart, I18n.T("hint.streamLock"));
-            uiTips.SetToolTip(numUpThreads, I18n.T("hint.streamLock"));
+            uiTips.SetToolTip(numUpThreads!, I18n.T("hint.streamLock"));
         }
         else
         {
             uiTips.SetToolTip(numVolUp, I18n.T("hint.volNoSeg"));
             uiTips.SetToolTip(cmbPackUp, I18n.T("hint.volNoSeg"));
             uiTips.SetToolTip(numPart, I18n.T("hint.multipart"));
-            uiTips.SetToolTip(numUpThreads, I18n.T("hint.multipart"));
+            uiTips.SetToolTip(numUpThreads!, I18n.T("hint.multipart"));
         }
 
         if (Environment.GetEnvironmentVariable("FA_DUMP_UI") == "1")
-            AppLog.Info($"UI规则 mp={mp} vol={numVolUp.Value}/{numVolUp.Enabled} pack={cmbPackUp.SelectedIndex}/{cmbPackUp.Enabled} part={numPart.Enabled} up={numUpThreads.Enabled}"
+            AppLog.Info($"UI规则 mp={mp} vol={numVolUp.Value}/{numVolUp.Enabled} pack={cmbPackUp.SelectedIndex}/{cmbPackUp.Enabled} part={numPart.Enabled} up={numUpThreads?.Enabled}"
                 + $" · 归档包索引={cmbPack?.SelectedIndex} 备份包索引={cmbPackUp?.SelectedIndex} 基准可用={Bench.Usable()} 用户选过={ui.PackUser}"
                 + $" · ui.Pack={ui.Pack} toml={Settings.TomlPath}({File.Exists(Settings.TomlPath)})");
 

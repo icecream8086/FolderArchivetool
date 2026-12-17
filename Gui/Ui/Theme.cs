@@ -161,6 +161,10 @@ public static class Theme
                     fl.BackColor = p.Window;
                     fl.ForeColor = p.Text;
                     break;
+                case UserControl uc:
+                    uc.BackColor = p.Window;
+                    uc.ForeColor = p.Text;
+                    break;
                 case Panel pnl:
                     pnl.BackColor = p.Window;
                     pnl.ForeColor = p.Text;

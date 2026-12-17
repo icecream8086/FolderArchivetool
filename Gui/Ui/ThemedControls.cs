@@ -49,7 +49,7 @@ public sealed class PickerBox : Control
 
     public IReadOnlyList<string> Items => items;
     public int SelectedIndex { get => selected; set { if (value == selected) return; selected = value; Invalidate(); SelectedIndexChanged?.Invoke(this, EventArgs.Empty); } }
-    public string SelectedItem => selected >= 0 && selected < items.Count ? items[selected] : null;
+    public string? SelectedItem => selected >= 0 && selected < items.Count ? items[selected] : null;
 
     public void SetItems(IEnumerable<string> values, int index = 0)
     {
@@ -231,6 +231,20 @@ public sealed class NumberBox : Control
         else if (!focused) { edit.BeginEdit(); value = edit.Value; }
         Invalidate();
         base.OnMouseDown(e);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        LayoutRects();
+        int h = rUp.Contains(e.Location) ? 1 : rDown.Contains(e.Location) ? 2 : 0;
+        if (h != hotPart) { hotPart = h; Invalidate(); }
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        if (hotPart != 0) { hotPart = 0; Invalidate(); }
+        base.OnMouseLeave(e);
     }
 
     protected override void OnMouseWheel(MouseEventArgs e)

@@ -58,7 +58,7 @@ public static partial class Engine
         if (fromS3)
         {
             // 分卷：key 本身不在，就按 key.001/.002/… 探测（HEAD 便宜，不列举）
-            var keys = s3.VolumeKeys(key);
+            var keys = s3!.VolumeKeys(key);
             if (keys.Count > 0)
             {
                 var s3Missing = Volumes.Missing(keys.Select(x => x.Value).ToList());
@@ -68,24 +68,24 @@ public static partial class Engine
                 long total = 0;
                 foreach (var k in keys)
                 {
-                    var (st2, len2) = s3.OpenRead(k);
+                    var (st2, len2) = s3!.OpenRead(k);
                     total += len2;
                     st2.Dispose();   // 只取长度，真正读的时候再逐个打开
                 }
-                source = new ConcatStream(keys.Select(k => (Func<Stream>)(() => s3.OpenRead(k).stream)).ToList());
+                source = new ConcatStream(keys.Select(k => (Func<Stream>)(() => s3!.OpenRead(k).stream)).ToList());
                 job.Stream.S3Stream = source;
                 job.St.TotalBytes = total;
                 job.DisplaySource = string.Join(" + ", keys.Select(x => x.Value)) + I18n.T("e.volumeSuffix", keys.Count);
             }
             else
             {
-                var (stream, len) = s3.OpenRead(key);
+                var (stream, len) = s3!.OpenRead(key);
                 job.Stream.S3Stream = stream;
                 job.St.TotalBytes = len;
                 source = stream;
             }
         }
-        else if (Volumes.LooksLikeVolume(archivePath))
+        else if (Volumes.LooksLikeVolume(archivePath!))
         {
             var set = Volumes.Resolve(files, archivePath!);
             var missing = Volumes.Missing(set);
@@ -98,8 +98,8 @@ public static partial class Engine
         }
         else
         {
-            source = files.OpenRead(archivePath);
-            job.St.TotalBytes = files.FileLength(archivePath);
+            source = files.OpenRead(archivePath!);
+            job.St.TotalBytes = files.FileLength(archivePath!);
         }
         files.CreateDirectory(target);
 
@@ -111,7 +111,7 @@ public static partial class Engine
         if (segInfo != null && segInfo.Segments.Count > 1)
         {
             job.Kind = "extractParallel";
-            job.St.TotalBytes = files.FileLength(archivePath);
+            job.St.TotalBytes = files.FileLength(archivePath!);
             foreach (var seg in segInfo.Segments)
             {
                 var z = StartZstd(job, new[] { "--no-progress", "-dc", "-q" }, null, true, true, true);
@@ -130,7 +130,7 @@ public static partial class Engine
                     }
                     try
                     {
-                        using var fs = files.Open(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                        using var fs = files.Open(archivePath!, FileMode.Open, FileAccess.Read, FileShare.Read);
                         fs.Seek(off, SeekOrigin.Begin);
                         var buf = new byte[1 << 20];
                         long left = len;

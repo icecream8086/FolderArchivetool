@@ -84,8 +84,8 @@ public sealed partial class MainForm
         btnOut.Click += (s, e) => { var p = PickFolder(txtOut.Text); if (p != null) txtOut.Text = p; };
         DropFolder(txtOut);
         txtArc.AllowDrop = true;
-        txtArc.DragEnter += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
-        txtArc.DragDrop += (s, e) => { var ps = (string[])e.Data.GetData(DataFormats.FileDrop); if (ps?.Length > 0) txtArc.Text = ps[0]; };
+        txtArc.DragEnter += (s, e) => { if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true) e.Effect = DragDropEffects.Copy; };
+        txtArc.DragDrop += (s, e) => { if (e.Data?.GetData(DataFormats.FileDrop) is string[] ps && ps.Length > 0) txtArc.Text = ps[0]; };
 
         cmbPackUp.SelectedIndexChanged += (s, e) =>
         {
